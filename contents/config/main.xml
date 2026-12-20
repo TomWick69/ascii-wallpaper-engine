@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0">
+  <kcfgfile name=""/>
+  <group name="General">
+    <entry name="MediaFile" type="String"><default></default></entry>
+    <entry name="MediaMode" type="Int"><default>0</default></entry>
+    <entry name="Muted" type="Bool"><default>true</default></entry>
+    <entry name="Ramp" type="Int"><default>0</default></entry>
+    <entry name="CellSize" type="Int"><default>8</default></entry>
+    <entry name="Sobel" type="Bool"><default>true</default></entry>
+    <entry name="EdgeStrength" type="Double"><default>1.0</default></entry>
+    <entry name="DitherMode" type="Int"><default>1</default></entry>
+    <entry name="DitherStrength" type="Double"><default>0.8</default></entry>
+    <entry name="ColorMode" type="Int"><default>0</default></entry>
+    <entry name="Theme" type="Int"><default>0</default></entry>
+    <entry name="Foreground" type="Color"><default>#adebcc</default></entry>
+    <entry name="Background" type="Color"><default>#070914</default></entry>
+    <entry name="Contrast" type="Double"><default>1.05</default></entry>
+    <entry name="Brightness" type="Double"><default>0.05</default></entry>
+    <entry name="Gamma" type="Double"><default>1.15</default></entry>
+    <entry name="Scanlines" type="Bool"><default>false</default></entry>
+    <entry name="PondWake" type="Bool"><default>false</default></entry>
+    <entry name="PondRadius" type="Int"><default>26</default></entry>
+    <entry name="PondStrength" type="Double"><default>0.7</default></entry>
+    <entry name="PondDuration" type="Double"><default>1.8</default></entry>
+    <entry name="Repulsion" type="Bool"><default>true</default></entry>
+    <entry name="PushRadius" type="Int"><default>160</default></entry>
+    <entry name="PushStrength" type="Double"><default>0.6</default></entry>
+    <entry name="Spotlight" type="Bool"><default>true</default></entry>
+    <entry name="GlowRadius" type="Int"><default>190</default></entry>
+    <entry name="GlowStrength" type="Double"><default>0.55</default></entry>
+    <entry name="Ripple" type="Bool"><default>true</default></entry>
+    <entry name="RippleRadius" type="Int"><default>460</default></entry>
+    <entry name="RippleStrength" type="Double"><default>0.7</default></entry>
+    <entry name="AutoPause" type="Bool"><default>true</default></entry>
+    <entry name="FrameRate" type="Int"><default>30</default></entry>
+  </group>
+</kcfg>

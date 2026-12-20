@@ -1,0 +1,15 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Id": "com.ritvik.asciiwallpaper",
+        "Name": "ASCII Wallpaper",
+        "Description": "Interactive ASCII art from still images and looping video",
+        "Icon": "utilities-terminal",
+        "Version": "1.3.0",
+        "License": "GPL-3.0-or-later",
+        "Website": "https://github.com/TomWick69/ascii-wallpaper-engine",
+        "Authors": [{ "Name": "Ritvik" }]
+    },
+    "X-KDE-ParentApp": "org.kde.plasmashell",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
