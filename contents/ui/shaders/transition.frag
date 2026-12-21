@@ -78,6 +78,16 @@ vec3 adjustColor(vec3 rgb) {
 vec3 sampleBox(vec2 cellMin, float scale) {
     vec2 halfTexel = 0.25 * invGridSize;
     vec2 maxUv = vec2(1.0) - halfTexel;
+    // At <=2.2x scale, 4 bilinear taps cover the exact 4x4 sub-texel box (2.25x fewer reads).
+    if (scale <= 2.2) {
+        vec3 sum4 = (
+            texture(media, clamp((cellMin + vec2(0.25, 0.25) * scale) * invGridSize, halfTexel, maxUv)).rgb +
+            texture(media, clamp((cellMin + vec2(0.75, 0.25) * scale) * invGridSize, halfTexel, maxUv)).rgb +
+            texture(media, clamp((cellMin + vec2(0.25, 0.75) * scale) * invGridSize, halfTexel, maxUv)).rgb +
+            texture(media, clamp((cellMin + vec2(0.75, 0.75) * scale) * invGridSize, halfTexel, maxUv)).rgb
+        );
+        return adjustColor(sum4 * 0.25);
+    }
     vec3 sum = vec3(0.0);
     for (int iy = 0; iy < 3; ++iy) {
         float oy = (float(iy) + 0.5) * (1.0 / 3.0);
@@ -99,7 +109,9 @@ float probeBoxLuma(vec2 cellMin, float scale) {
         texture(media, clamp((cellMin + vec2(0.25, 0.75) * scale) * invGridSize, halfTexel, maxUv)).rgb +
         texture(media, clamp((cellMin + vec2(0.75, 0.75) * scale) * invGridSize, halfTexel, maxUv)).rgb
     ) * 0.25;
-    return dot(adjustColor(probeRgb), luma);
+    vec3 adj = clamp((probeRgb - 0.5) * contrast + 0.5 + brightness, 0.0, 1.0);
+    float l = dot(adj, luma);
+    return abs(invGamma - 1.0) > 1e-4 ? pow(max(l, 0.0), invGamma) : l;
 }
 
 vec4 compositeCell(vec2 pixel, vec2 curFrac, vec3 rgb, float idx, float decodeAmt, float boxA, float glyphA) {
@@ -121,6 +133,14 @@ vec4 compositeCell(vec2 pixel, vec2 curFrac, vec3 rgb, float idx, float decodeAm
 
 // Style 0: Video-accurate uniform scattered coarse-tile reveal -> smooth centered global resolution focus.
 vec4 renderFocusZoom(vec2 pixel, vec2 grid, float u, vec2 seedVec) {
+    // Fast path for final locked frames where all 1x cells read final cellData directly.
+    if (u >= 0.985) {
+        vec2 curTile = floor(grid);
+        vec2 curFrac = grid - curTile;
+        vec4 data = texture(cells, (curTile + 0.5) * invGridSize);
+        return compositeCell(pixel, curFrac, data.rgb, floor(data.a * 255.0 + 0.5), 0.0, 1.0, 1.0);
+    }
+
     float startScale = clamp(gridSize.y / 13.5, 2.0, 12.0);
     vec2 pivotCells = floor(gridSize * 0.5);
     vec2 pivotPx = pivotCells / gridScale;
@@ -131,19 +151,24 @@ vec4 renderFocusZoom(vec2 pixel, vec2 grid, float u, vec2 seedVec) {
     const float T_ZOOM_END = 0.93;
     const float FADE_W = 0.11;
 
-    vec2 rootGrid = (pixel - pivotPx) * (gridScale / startScale) + pivotCells;
-    vec2 rootTile = floor(rootGrid);
-    vec2 rootCellMin = (rootTile - pivotCells) * startScale + pivotCells;
-    float rootLuma = probeBoxLuma(rootCellMin, startScale);
+    float reveal = 1.0;
+    float popDecode = 0.0;
+    // Skip root-tile luma probing (4 texture fetches + valueNoise) once Phase 1 has completed.
+    if (u < T_ZOOM_START + 0.08) {
+        vec2 rootGrid = (pixel - pivotPx) * (gridScale / startScale) + pivotCells;
+        vec2 rootTile = floor(rootGrid);
+        vec2 rootCellMin = (rootTile - pivotCells) * startScale + pivotCells;
+        float rootLuma = probeBoxLuma(rootCellMin, startScale);
 
-    float nCluster = valueNoise(rootTile * 0.28 + seedVec);
-    float nRand = hash12(rootTile + seedVec + vec2(17.3, 41.7));
-    float rootOrder = smoothstep(0.16, 0.84, 0.42 * nCluster + 0.46 * nRand + 0.12 * (1.0 - rootLuma));
-    float tAppear = rootOrder * (T_REVEAL - FADE_W);
-    float reveal = max(smoothstep(tAppear, tAppear + FADE_W, u), smoothstep(T_ZOOM_START, T_REVEAL + 0.02, u));
-
-    if (reveal <= 0.0001)
-        return vec4(0.0);
+        float nCluster = valueNoise(rootTile * 0.28 + seedVec);
+        float nRand = hash12(rootTile + seedVec + vec2(17.3, 41.7));
+        float rootOrder = smoothstep(0.16, 0.84, 0.42 * nCluster + 0.46 * nRand + 0.12 * (1.0 - rootLuma));
+        float tAppear = rootOrder * (T_REVEAL - FADE_W);
+        reveal = max(smoothstep(tAppear, tAppear + FADE_W, u), smoothstep(T_ZOOM_START, T_REVEAL + 0.02, u));
+        if (reveal <= 0.0001)
+            return vec4(0.0);
+        popDecode = 1.0 - smoothstep(0.0, 0.13, max(0.0, u - tAppear));
+    }
 
     // Phase 2: Uniform global cell-size zoom down to 1x, centered on the grid-aligned pivot.
     float z = clamp((u - T_ZOOM_START) / (T_ZOOM_END - T_ZOOM_START), 0.0, 1.0);
@@ -157,8 +182,6 @@ vec4 renderFocusZoom(vec2 pixel, vec2 grid, float u, vec2 seedVec) {
     vec2 curFrac = curGrid - curTile;
 
     // Subtle terminal-decode shimmer right when giant tiles appear and gently during active focus.
-    float popDecode = (u < T_ZOOM_START + 0.08)
-        ? (1.0 - smoothstep(0.0, 0.13, max(0.0, u - tAppear))) : 0.0;
     float focusMotion = sin(z * 3.14159265) * 0.22;
     float decodeAmt = max(popDecode * 0.75, focusMotion) * smoothstep(0.985, 0.92, u);
 
@@ -206,24 +229,30 @@ vec4 renderFocusZoom(vec2 pixel, vec2 grid, float u, vec2 seedVec) {
 // Style 1: Staggered per-cell quadtree subdivision (4x/8x -> 2x -> 1x).
 vec4 renderQuadtree(vec2 pixel, vec2 grid, float u, vec2 seedVec) {
     int maxLvl = int(clamp(floor(maxPower + 0.5), 1.0, 4.0));
-    float rootScale = exp2(float(maxLvl));
-    vec2 rootTile = floor(grid / rootScale);
-    float rootLuma = probeBoxLuma(rootTile * rootScale, rootScale);
-
     const float T_COVER = 0.40;
     const float FADE_W = 0.10;
-    float nCluster = valueNoise(rootTile * 0.28 + seedVec);
-    float nRand = hash12(rootTile + seedVec + vec2(17.3, 41.7));
-    float rootOrder = smoothstep(0.16, 0.84, 0.42 * nCluster + 0.46 * nRand + 0.12 * (1.0 - rootLuma));
-    float tAppear = rootOrder * (T_COVER - FADE_W);
-    float reveal = smoothstep(tAppear, tAppear + FADE_W, u);
-
-    if (reveal <= 0.0001)
-        return vec4(0.0);
-
     const float T_REFINE_START = 0.32;
     const float T_REFINE_END = 0.94;
     float stepSpan = (T_REFINE_END - T_REFINE_START) / float(maxLvl);
+    float rootStageEnd = T_REFINE_START + stepSpan + (maxLvl > 1 ? 0.12 * stepSpan : 0.0);
+
+    float tAppear = 0.0;
+    float reveal = 1.0;
+    // Skip root-tile 4-tap luma probe & noise once all root tiles are guaranteed revealed and split.
+    if (u < max(T_COVER + 0.14, rootStageEnd)) {
+        float rootScale = exp2(float(maxLvl));
+        vec2 rootTile = floor(grid / rootScale);
+        float rootLuma = probeBoxLuma(rootTile * rootScale, rootScale);
+
+        float nCluster = valueNoise(rootTile * 0.28 + seedVec);
+        float nRand = hash12(rootTile + seedVec + vec2(17.3, 41.7));
+        float rootOrder = smoothstep(0.16, 0.84, 0.42 * nCluster + 0.46 * nRand + 0.12 * (1.0 - rootLuma));
+        tAppear = rootOrder * (T_COVER - FADE_W);
+        reveal = smoothstep(tAppear, tAppear + FADE_W, u);
+
+        if (reveal <= 0.0001)
+            return vec4(0.0);
+    }
 
     int lvl = maxLvl;
     float splitAge = 1.0;
@@ -234,6 +263,12 @@ vec4 renderQuadtree(vec2 pixel, vec2 grid, float u, vec2 seedVec) {
         int s = maxLvl - k;
         float stageStart = T_REFINE_START + float(s) * stepSpan - (s > 0 ? 0.22 * stepSpan : 0.0);
         float stageEnd = T_REFINE_START + float(s + 1) * stepSpan + (s < maxLvl - 1 ? 0.12 * stepSpan : 0.0);
+
+        if (u >= stageEnd + 0.095) {
+            lvl = k - 1;
+            splitAge = 1.0;
+            continue;
+        }
 
         float pScale = exp2(float(k));
         vec2 pTile = floor(grid / pScale);

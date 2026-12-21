@@ -27,6 +27,9 @@ VideoOutput {
         loops: MediaPlayer.Infinite
         videoOutput: output
         audioOutput: sound.item as AudioOutput
+        // Skip demuxing/decoding audio & subtitle tracks entirely when muted.
+        activeAudioTrack: output.muted ? -1 : 0
+        activeSubtitleTrack: -1
         onSourceChanged: {
             output.mediaReady = false
             Qt.callLater(output.syncPlayer)
@@ -52,7 +55,7 @@ VideoOutput {
     Connections {
         target: output.videoSink
         function onVideoFrameChanged() {
-            if (output.mediaReady)
+            if (output.mediaReady && !output.paused)
                 output.frameArrived()
         }
     }

@@ -20,10 +20,15 @@ Item {
     readonly property int columns: Math.max(5, glyphs.sourceSize.width / 16)
     readonly property bool repulsionActive: config.Repulsion && config.PushStrength > 0
     readonly property bool spotlightActive: config.Spotlight && config.GlowStrength > 0
-    readonly property bool hoverConfigured: (config.PondWake && config.PondStrength > 0)
-                                            || repulsionActive || spotlightActive
+    readonly property bool pondConfigured: config.PondWake && config.PondStrength > 0
+    readonly property bool hoverConfigured: pondConfigured || repulsionActive || spotlightActive
+    readonly property int imageSourceCap: Math.max(
+        1024,
+        Math.ceil(Math.max(width, height) * Screen.devicePixelRatio * 1.25)
+    )
+    readonly property PondWake pondItem: pondLoader.item as PondWake
+    readonly property bool pondActive: !!(pondItem?.active)
     readonly property var videoItem: videoLoader.item
-    readonly property bool videoPlaying: video && !paused && !!(videoItem?.playing)
 
     readonly property bool transitionEnabled: config.Transition !== false
     readonly property real transitionDurationMs: Math.max(300, Math.min(5000, Number(config.TransitionDuration ?? 1.8) * 1000))
@@ -34,7 +39,7 @@ Item {
 
     property bool captureQueued: false
     property bool analysisQueued: false
-    property bool videoDirty: false
+    property double lastVideoCaptureMs: 0
     property bool capturedFirstVideoFrame: false
 
     property bool initialized: false
@@ -109,6 +114,7 @@ Item {
             return
         if (!capturedFirstVideoFrame) {
             capturedFirstVideoFrame = true
+            lastVideoCaptureMs = Date.now()
             onMediaReady()
             return
         }
@@ -116,8 +122,14 @@ Item {
             return
         if (!capped) {
             captureNow()
-        } else {
-            videoDirty = true
+            return
+        }
+        // Throttle video frames directly by timestamp instead of running a
+        // polling Timer, eliminating 30Hz wakeups and frame-pacing beat jitter.
+        const now = Date.now()
+        if (now - lastVideoCaptureMs >= intervalMs - 2) {
+            lastVideoCaptureMs = now
+            captureNow()
         }
     }
 
@@ -131,8 +143,10 @@ Item {
             waitingForBackdrop = false
             return
         }
-        const captureTarget = (transitionActive && !waitingForBackdrop && transitionProgress >= 0.36)
-            ? transitionEffect : outputEffect
+        const activeTransition = transitionLoader.item as Item
+        const captureTarget = (transitionActive && !waitingForBackdrop
+                && transitionProgress >= 0.36 && activeTransition)
+            ? activeTransition : outputEffect
         frozenBackdrop.textureSize = Qt.size(Math.max(1, Math.round(width)),
                                              Math.max(1, Math.round(height)))
         frozenBackdrop.sourceItem = captureTarget
@@ -197,7 +211,8 @@ Item {
     }
 
     function startNormalToAscii(fromUri: string) {
-        pond.reset()
+        if (pondItem)
+            pondItem.reset()
         holdingRaw = false
         transitionReverse = false
         transitionUseFrozen = false
@@ -222,7 +237,8 @@ Item {
     }
 
     function startAsciiToAscii() {
-        pond.reset()
+        if (pondItem)
+            pondItem.reset()
         holdingRaw = false
         transitionReverse = false
         transitionUseRaw = false
@@ -237,7 +253,8 @@ Item {
     }
 
     function startAsciiToNormal() {
-        pond.reset()
+        if (pondItem)
+            pondItem.reset()
         holdingRaw = false
         transitionReverse = true
         transitionUseFrozen = false
@@ -289,13 +306,13 @@ Item {
             requestCapture()
     }
     onVideoChanged: {
-        videoDirty = false
+        lastVideoCaptureMs = 0
         capturedFirstVideoFrame = false
         if (!video && !waitingForBackdrop && !waitingForMedia)
             requestCapture()
     }
     onPathChanged: {
-        videoDirty = false
+        lastVideoCaptureMs = 0
         capturedFirstVideoFrame = false
         mediaLoaded = false
         if (!initialized || path === committedPath)
@@ -325,7 +342,7 @@ Item {
         if (paused && (transitionActive || waitingForBackdrop || waitingForMedia)) {
             cancelTransition()
         } else if (!paused && video) {
-            videoDirty = true
+            lastVideoCaptureMs = 0
         }
     }
 
@@ -360,6 +377,8 @@ Item {
                 asynchronous: true
                 cache: false
                 fillMode: Image.PreserveAspectCrop
+                sourceSize.width: view.imageSourceCap
+                sourceSize.height: view.imageSourceCap
                 source: view.path || "../assets/dusk.png"
                 onStatusChanged: {
                     if (status === Image.Ready)
@@ -396,6 +415,8 @@ Item {
             asynchronous: false
             cache: false
             fillMode: Image.PreserveAspectCrop
+            sourceSize.width: view.imageSourceCap
+            sourceSize.height: view.imageSourceCap
             source: view.transitionFromSource
         }
     }
@@ -481,15 +502,18 @@ Item {
         live: false
     }
 
-    PondWake {
-        id: pond
-        tracking: !view.paused && !view.transitionActive && !view.holdingRaw
-                  && view.config.PondWake && view.config.PondStrength > 0
-        grid: view.grid
-        viewport: Qt.size(view.width, view.height)
-        intervalMs: motion.interval
-        radius: view.config.PondRadius
-        duration: view.config.PondDuration
+    // Load the 3-buffer PondWake solver only when PondWake is enabled in config.
+    Loader {
+        id: pondLoader
+        active: view.pondConfigured
+        sourceComponent: PondWake {
+            tracking: !view.paused && !view.transitionActive && !view.holdingRaw && view.pondConfigured
+            grid: view.grid
+            viewport: Qt.size(view.width, view.height)
+            intervalMs: motion.interval
+            radius: view.config.PondRadius
+            duration: view.config.PondDuration
+        }
     }
 
     // Plasma Folder View handles hover before it reaches the window root.
@@ -514,16 +538,43 @@ Item {
 
     HoverHandler {
         id: hover
+        property real lastRawX: -1e9
+        property real lastRawY: -1e9
+        property bool lastHovered: false
         parent: view.hoverConfigured
             ? (view.desktopInput(view.Window.contentItem, view.width * 0.75, view.height * 0.75)
                ?? view.Window.contentItem ?? view)
             : view
         blocking: false
         enabled: !view.paused && view.hoverConfigured
-        onPointChanged: motion.pending = true
-        onParentChanged: pond.breakStroke()
+        onPointChanged: {
+            // Qt 6's QQuickDeliveryAgent re-delivers frame-sync hover events every
+            // 100ms even for a stationary pointer; ignore unchanged coordinates so
+            // static wallpapers stay at 0% idle CPU/GPU instead of looping at 10Hz.
+            const pos = hover.point.position
+            if (hover.hovered === lastHovered
+                    && Math.abs(pos.x - lastRawX) < 0.25
+                    && Math.abs(pos.y - lastRawY) < 0.25)
+                return
+            lastHovered = hover.hovered
+            lastRawX = pos.x
+            lastRawY = pos.y
+            motion.pending = true
+        }
+        onParentChanged: {
+            lastRawX = -1e9
+            lastRawY = -1e9
+            if (view.pondItem)
+                view.pondItem.breakStroke()
+        }
         onHoveredChanged: {
-            pond.breakStroke()
+            lastHovered = hover.hovered
+            if (!hover.hovered) {
+                lastRawX = -1e9
+                lastRawY = -1e9
+            }
+            if (view.pondItem)
+                view.pondItem.breakStroke()
             motion.pending = true
         }
     }
@@ -534,7 +585,7 @@ Item {
         parent: view.Window.contentItem ?? view
         anchors.fill: parent
         z: 1000
-        visible: view.visible && !view.paused && view.config.Ripple
+        visible: view.visible && !view.paused && view.config.Ripple && view.config.RippleStrength > 0
         enabled: visible
         acceptedButtons: Qt.LeftButton
         onPressed: mouse => {
@@ -570,8 +621,8 @@ Item {
         onTriggered: view.cancelTransition()
     }
 
-    // Single synchronized timer for capped video frame pacing and pointer effects.
-    // Coalesces pointer events and stops ticking as soon as effects settle.
+    // Pointer-effects timer only — stops completely during idle playback so
+    // video wallpapers wake zero JS timers when the pointer is at rest.
     Timer {
         id: motion
         property bool pending: false
@@ -582,26 +633,29 @@ Item {
         property double started: 0
         property real phase: 1
         readonly property real velocityDecay: Math.exp(-interval / 85)
-        readonly property bool motionActive: pending || pond.active || phase < 1
+        readonly property bool motionActive: pending || view.pondActive || phase < 1
                                              || velocity.x !== 0 || velocity.y !== 0
         interval: view.capped ? view.intervalMs : 16
         repeat: true
-        running: !view.paused && (motionActive || (view.capped && view.videoPlaying))
+        running: !view.paused && motionActive
         onTriggered: {
-            if (view.capped && view.videoDirty && !view.waitingForBackdrop) {
-                view.videoDirty = false
-                view.captureNow()
-            }
             if (!motionActive)
                 return
             if (pending) {
                 cursorHovered = hover.hovered
-                cursor = hover.hovered ? view.mapFromItem(hover.parent, hover.point.position)
-                                       : Qt.point(-5000, -5000)
+                const nextCursor = hover.hovered
+                    ? view.mapFromItem(hover.parent, hover.point.position)
+                    : Qt.point(-5000, -5000)
+                if (Math.abs(nextCursor.x - cursor.x) >= 0.25
+                        || Math.abs(nextCursor.y - cursor.y) >= 0.25) {
+                    cursor = nextCursor
+                }
                 if (hover.hovered && view.repulsionActive) {
                     const v = hover.point.velocity
-                    velocity = Qt.point(Math.max(-900, Math.min(900, v.x)),
-                                        Math.max(-900, Math.min(900, v.y)))
+                    const vx = Math.max(-900, Math.min(900, v.x))
+                    const vy = Math.max(-900, Math.min(900, v.y))
+                    if (vx !== velocity.x || vy !== velocity.y)
+                        velocity = Qt.point(vx, vy)
                 } else if (velocity.x !== 0 || velocity.y !== 0) {
                     velocity = Qt.point(0, 0)
                 }
@@ -616,9 +670,10 @@ Item {
                         : Qt.point(vx * velocityDecay, vy * velocityDecay)
                 }
             }
-            const needClock = pond.tracking || phase < 1
+            const pond = view.pondItem
+            const needClock = !!(pond?.tracking) || phase < 1
             const now = needClock ? Date.now() : 0
-            if (pond.tracking)
+            if (pond && pond.tracking)
                 pond.advance(hover.hovered ? cursor : null, now)
             if (phase < 1)
                 phase = Math.min(1, (now - started) / 1000)
@@ -645,9 +700,10 @@ Item {
 
         property var cells: cellData
         property var atlas: glyphs
-        property var offsets: pond.active ? pond.offsets : cellData
-        property vector4d pondBounds: pond.bounds
-        property real pondAmount: pond.active ? Math.sqrt(Math.max(0, view.config.PondStrength * pond.fade)) : 0
+        property var offsets: view.pondActive && view.pondItem ? view.pondItem.offsets : cellData
+        property vector4d pondBounds: view.pondItem ? view.pondItem.bounds : Qt.vector4d(0, 0, 0, 0)
+        property real pondAmount: view.pondActive && view.pondItem
+                                  ? Math.sqrt(Math.max(0, view.config.PondStrength * view.pondItem.fade)) : 0
         property size resolution: Qt.size(width, height)
         property size gridScale: Qt.size(view.grid.width / Math.max(1, width),
                                          view.grid.height / Math.max(1, height))
@@ -670,7 +726,7 @@ Item {
         property real rippleScale: rippleActive ? 16 * view.config.RippleStrength * (1 - motion.phase) : 0
         property size rippleBounds2: rippleActive ? Qt.size(rippleMinR * rippleMinR, rippleMaxR * rippleMaxR)
                                                   : Qt.size(0, 0)
-        fragmentShader: pond.active ? "shaders/glyphs_pond.frag.qsb" : "shaders/glyphs.frag.qsb"
+        fragmentShader: view.pondActive ? "shaders/glyphs_pond.frag.qsb" : "shaders/glyphs.frag.qsb"
     }
 
     // Frozen snapshot of the previous rendered ASCII wallpaper during ASCII->ASCII switches.
@@ -692,38 +748,41 @@ Item {
         }
     }
 
-    // Coarse-to-fine ASCII materialization / dissolve shader, active only during transitions.
-    ShaderEffect {
-        id: transitionEffect
+    // Load the coarse-to-fine transition shader only while a transition is running.
+    Loader {
+        id: transitionLoader
         anchors.fill: parent
         z: 2
-        visible: view.transitionActive && !view.waitingForBackdrop
-        blending: true
+        active: view.transitionActive && !view.waitingForBackdrop
+        sourceComponent: ShaderEffect {
+            anchors.fill: parent
+            blending: true
 
-        property var media: frame
-        property var cells: cellData
-        property var atlas: glyphs
-        property color foreground: view.config.Foreground
-        property color background: view.config.Background
-        property size resolution: Qt.size(width, height)
-        property size gridSize: view.grid
-        property size invGridSize: view.invGridSize
-        property size gridScale: Qt.size(view.grid.width / Math.max(1, width),
-                                         view.grid.height / Math.max(1, height))
-        property real invColumns: 1 / view.columns
-        property real levels: view.columns - 4
-        property real colorMode: view.config.ColorMode
-        property real scanlines: view.config.Scanlines ? 1 : 0
-        property real contrast: view.config.Contrast
-        property real brightness: view.config.Brightness
-        property real invGamma: 1 / Math.max(view.config.Gamma, 0.1)
-        property real ditherMode: view.config.DitherMode
-        property real ditherStrength: view.config.DitherStrength
-        property real progress: view.transitionReverse ? (1.0 - view.transitionProgress) : view.transitionProgress
-        property real elapsed: view.transitionElapsed
-        property real maxPower: view.transitionMaxPower
-        property real seed: view.transitionSeed
-        property real transitionStyle: Number(view.config.TransitionStyle ?? 0)
-        fragmentShader: "shaders/transition.frag.qsb"
+            property var media: frame
+            property var cells: cellData
+            property var atlas: glyphs
+            property color foreground: view.config.Foreground
+            property color background: view.config.Background
+            property size resolution: Qt.size(width, height)
+            property size gridSize: view.grid
+            property size invGridSize: view.invGridSize
+            property size gridScale: Qt.size(view.grid.width / Math.max(1, width),
+                                             view.grid.height / Math.max(1, height))
+            property real invColumns: 1 / view.columns
+            property real levels: view.columns - 4
+            property real colorMode: view.config.ColorMode
+            property real scanlines: view.config.Scanlines ? 1 : 0
+            property real contrast: view.config.Contrast
+            property real brightness: view.config.Brightness
+            property real invGamma: 1 / Math.max(view.config.Gamma, 0.1)
+            property real ditherMode: view.config.DitherMode
+            property real ditherStrength: view.config.DitherStrength
+            property real progress: view.transitionReverse ? (1.0 - view.transitionProgress) : view.transitionProgress
+            property real elapsed: view.transitionElapsed
+            property real maxPower: view.transitionMaxPower
+            property real seed: view.transitionSeed
+            property real transitionStyle: Number(view.config.TransitionStyle ?? 0)
+            fragmentShader: "shaders/transition.frag.qsb"
+        }
     }
 }

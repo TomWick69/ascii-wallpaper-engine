@@ -100,36 +100,52 @@ void main() {
                     glint = dot(shift, vec2(-0.45, -0.65));
             }
         } else {
-            for (int y = -1; y <= 1; ++y) {
-                if ((y < 0 && frac.y >= maxShift.y) || (y > 0 && (1.0 - frac.y) > maxShift.y))
-                    continue;
-                float homeY = tile.y + float(y);
-                if (homeY < 0.0 || homeY >= gridSize.y)
-                    continue;
-                float centerY = (homeY + 0.5) * invGridSize.y;
-                for (int x = -1; x <= 1; ++x) {
-                    if ((x < 0 && frac.x >= maxShift.x) || (x > 0 && (1.0 - frac.x) > maxShift.x))
+            // Check the home cell first using already-fetched homeData & offInfo.xy
+            // to skip 2 redundant texture reads and early-out immediately on opaque ink.
+            vec2 homeShift = offInfo.xy * pondAmount;
+            vec2 homeLocal = frac - homeShift;
+            if (all(greaterThanEqual(homeLocal, vec2(0.0))) && all(lessThan(homeLocal, vec2(1.0)))
+                    && all(greaterThanEqual(tile, vec2(0.0))) && all(lessThan(tile, gridSize))) {
+                float alpha = coverage(homeLocal, homeData.a);
+                if (alpha > 0.0) {
+                    ink = alpha;
+                    glint = dot(homeShift, vec2(-0.45, -0.65));
+                }
+            }
+            if (ink < 1.0) {
+                for (int y = -1; y <= 1; ++y) {
+                    if ((y < 0 && frac.y >= maxShift.y) || (y > 0 && (1.0 - frac.y) > maxShift.y))
                         continue;
-                    float homeX = tile.x + float(x);
-                    if (homeX < 0.0 || homeX >= gridSize.x)
+                    float homeY = tile.y + float(y);
+                    if (homeY < 0.0 || homeY >= gridSize.y)
                         continue;
-                    vec2 center = vec2((homeX + 0.5) * invGridSize.x, centerY);
-                    vec2 shift = texture(offsets, center).xy * pondAmount;
-                    vec2 local = frac - vec2(float(x), float(y)) - shift;
-                    if (all(greaterThanEqual(local, vec2(0.0))) && all(lessThan(local, vec2(1.0)))) {
-                        vec4 glyph = texture(cells, center);
-                        float alpha = coverage(local, glyph.a);
-                        if (alpha > ink) {
-                            ink = alpha;
-                            data = glyph;
-                            glint = dot(shift, vec2(-0.45, -0.65));
-                            if (ink >= 1.0)
-                                break;
+                    float centerY = (homeY + 0.5) * invGridSize.y;
+                    for (int x = -1; x <= 1; ++x) {
+                        if (x == 0 && y == 0)
+                            continue;
+                        if ((x < 0 && frac.x >= maxShift.x) || (x > 0 && (1.0 - frac.x) > maxShift.x))
+                            continue;
+                        float homeX = tile.x + float(x);
+                        if (homeX < 0.0 || homeX >= gridSize.x)
+                            continue;
+                        vec2 center = vec2((homeX + 0.5) * invGridSize.x, centerY);
+                        vec2 shift = texture(offsets, center).xy * pondAmount;
+                        vec2 local = frac - vec2(float(x), float(y)) - shift;
+                        if (all(greaterThanEqual(local, vec2(0.0))) && all(lessThan(local, vec2(1.0)))) {
+                            vec4 glyph = texture(cells, center);
+                            float alpha = coverage(local, glyph.a);
+                            if (alpha > ink) {
+                                ink = alpha;
+                                data = glyph;
+                                glint = dot(shift, vec2(-0.45, -0.65));
+                                if (ink >= 1.0)
+                                    break;
+                            }
                         }
                     }
+                    if (ink >= 1.0)
+                        break;
                 }
-                if (ink >= 1.0)
-                    break;
             }
         }
     } else {

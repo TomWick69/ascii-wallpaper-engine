@@ -25,13 +25,15 @@ void main() {
 
     vec2 center = texture(drift, uv).xy;
     vec2 reach = abs(center);
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            if (x == 0 && y == 0)
-                continue;
-            vec2 o = abs(texture(drift, uv + vec2(float(x), float(y)) * invGridSize).xy);
-            reach = max(reach, o);
-        }
-    }
+    vec2 dx = vec2(invGridSize.x, 0.0);
+    vec2 dy = vec2(0.0, invGridSize.y);
+    reach = max(reach, abs(texture(drift, uv - dx - dy).xy));
+    reach = max(reach, abs(texture(drift, uv      - dy).xy));
+    reach = max(reach, abs(texture(drift, uv + dx - dy).xy));
+    reach = max(reach, abs(texture(drift, uv - dx     ).xy));
+    reach = max(reach, abs(texture(drift, uv + dx     ).xy));
+    reach = max(reach, abs(texture(drift, uv - dx + dy).xy));
+    reach = max(reach, abs(texture(drift, uv      + dy).xy));
+    reach = max(reach, abs(texture(drift, uv + dx + dy).xy));
     fragColor = vec4(center, reach);
 }

@@ -12,6 +12,7 @@ layout(std140, binding = 0) uniform buf {
     vec4 background;
     vec2 resolution;
     vec2 gridScale;
+    vec2 gridSize;
     vec2 invGridSize;
     vec2 uMousePos;
     vec2 uMouseVel;
@@ -37,37 +38,48 @@ float coverage(vec2 local, float code) {
 }
 
 void main() {
-    vec2 pixel = qt_TexCoord0 * resolution;
-    vec2 p = pixel;
+    vec2 grid;
     float glow = 0.0;
+    float pixelY = 0.0;
 
-    if (mouseMaxR2 > 0.0) {
-        vec2 delta = pixel - uMousePos;
-        float dist2 = dot(delta, delta);
-        if (dist2 < mouseMaxR2) {
-            float dist = sqrt(dist2);
-            if (pushStrength > 0.0 && dist < pushRadius) {
-                float falloff = 1.0 - smoothstep(0.0, pushRadius, dist);
-                p -= pushStrength * falloff * (0.48 * delta + 0.018 * uMouseVel);
-            }
-            if (glowStrength > 0.0 && dist < glowRadius) {
-                glow = glowStrength * (1.0 - smoothstep(0.0, glowRadius, dist));
+    if (mouseMaxR2 > 0.0 || rippleScale > 0.0) {
+        vec2 pixel = qt_TexCoord0 * resolution;
+        pixelY = pixel.y;
+        vec2 p = pixel;
+
+        if (mouseMaxR2 > 0.0) {
+            vec2 delta = pixel - uMousePos;
+            float dist2 = dot(delta, delta);
+            if (dist2 < mouseMaxR2) {
+                float dist = sqrt(dist2);
+                if (pushStrength > 0.0 && dist < pushRadius) {
+                    float falloff = 1.0 - smoothstep(0.0, pushRadius, dist);
+                    p -= pushStrength * falloff * (0.48 * delta + 0.018 * uMouseVel);
+                }
+                if (glowStrength > 0.0 && dist < glowRadius) {
+                    glow = glowStrength * (1.0 - smoothstep(0.0, glowRadius, dist));
+                }
             }
         }
-    }
 
-    if (rippleScale > 0.0) {
-        vec2 delta = pixel - uClickPos;
-        float dist2 = dot(delta, delta);
-        if (dist2 >= rippleBounds2.x && dist2 < rippleBounds2.y) {
-            float dist = sqrt(dist2);
-            float wave = (dist - rippleCenter) * (1.0 / 24.0);
-            float envelope = 1.0 - smoothstep(0.0, 3.0, abs(wave));
-            p -= delta * (sin(wave * 3.0) * envelope * rippleScale / max(1.0, dist));
+        if (rippleScale > 0.0) {
+            vec2 delta = pixel - uClickPos;
+            float dist2 = dot(delta, delta);
+            if (dist2 >= rippleBounds2.x && dist2 < rippleBounds2.y) {
+                float dist = sqrt(dist2);
+                float wave = (dist - rippleCenter) * (1.0 / 24.0);
+                float envelope = 1.0 - smoothstep(0.0, 3.0, abs(wave));
+                p -= delta * (sin(wave * 3.0) * envelope * rippleScale / max(1.0, dist));
+            }
         }
+
+        grid = p * gridScale;
+    } else {
+        grid = qt_TexCoord0 * gridSize;
+        if (scanlines > 0.5)
+            pixelY = qt_TexCoord0.y * resolution.y;
     }
 
-    vec2 grid = p * gridScale;
     vec2 tile = floor(grid);
     vec2 frac = grid - tile;
     vec4 data = texture(cells, (tile + 0.5) * invGridSize);
@@ -86,6 +98,6 @@ void main() {
     }
 
     if (scanlines > 0.5)
-        color *= 0.95 + 0.05 * cos(pixel.y * 1.5707963);
+        color *= 0.95 + 0.05 * cos(pixelY * 1.5707963);
     fragColor = vec4(color, 1.0) * qt_Opacity;
 }
