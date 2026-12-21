@@ -44,6 +44,12 @@ ColumnLayout {
     property alias cfg_RippleStrength: ripple.strength
     property alias cfg_AutoPause: pause.checked
     property alias cfg_FrameRate: fps.value
+    property alias cfg_Transition: transitionToggle.checked
+    property alias cfg_TransitionStyle: transitionStyle.currentIndex
+    property alias cfg_TransitionDuration: transitionDuration.value
+    property int cfg_TransitionMode
+    property string cfg_TransitionNonce
+    property string cfg_TransitionFrom
 
     component Scale: RowLayout {
         id: scaleRow
@@ -158,6 +164,26 @@ ColumnLayout {
         Controls.CheckBox {
             id: pause
             text: "Pause for maximized or fullscreen windows"
+        }
+        Kirigami.Separator { Kirigami.FormData.isSection: true }
+        Controls.CheckBox {
+            id: transitionToggle
+            text: "Animate wallpaper transitions"
+        }
+        Controls.ComboBox {
+            id: transitionStyle
+            Kirigami.FormData.label: "Transition style:"
+            model: ["Focus zoom (video)", "Quadtree shatter"]
+            enabled: transitionToggle.checked
+        }
+        Scale {
+            id: transitionDuration
+            Kirigami.FormData.label: "Transition speed:"
+            from: 0.6
+            to: 3.5
+            step: 0.1
+            suffix: " s"
+            enabled: transitionToggle.checked
         }
     }
     FileDialog {

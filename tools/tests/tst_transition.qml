@@ -1,0 +1,133 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtTest
+import "../../contents/ui"
+
+Item {
+    id: scene
+    width: 640
+    height: 360
+
+    readonly property var baseConfig: ({
+        MediaFile: "", MediaMode: 0, Muted: true, FrameRate: 30,
+        CellSize: 6, Ramp: 1, ColorMode: 0, Foreground: "#ffffff", Background: "#070914",
+        Sobel: false, DitherMode: 0, DitherStrength: 0, Scanlines: false,
+        Gamma: 1, Contrast: 1, Brightness: 0,
+        Repulsion: false, Spotlight: false, Ripple: false,
+        PushRadius: 100, GlowRadius: 100, RippleRadius: 100,
+        PondWake: false, PondStrength: 0.7, PondRadius: 26, PondDuration: 1.8,
+        Transition: true, TransitionStyle: 0, TransitionDuration: 0.45,
+        TransitionMode: 0, TransitionNonce: "", TransitionFrom: ""
+    })
+
+    Loader {
+        id: host
+        anchors.fill: parent
+        active: false
+        property var cfg: scene.baseConfig
+        sourceComponent: AsciiView {
+            config: host.cfg
+            paused: false
+        }
+    }
+
+    TestCase {
+        name: "AsciiTransition"
+        when: windowShown
+
+        function mountView(overrides) {
+            host.active = false
+            host.cfg = Object.assign({}, scene.baseConfig, overrides || {})
+            host.active = true
+            verify(host.item !== null)
+            return host.item
+        }
+
+        function test_staleNonceIgnored() {
+            const view = mountView({
+                TransitionMode: 1,
+                TransitionNonce: "1000"
+            })
+            wait(120)
+            compare(view.transitionActive, false)
+            compare(view.holdingRaw, false)
+        }
+
+        function test_normalToAsciiAndReverse() {
+            const nonce1 = String(Date.now())
+            const view = mountView({
+                TransitionMode: 1,
+                TransitionNonce: nonce1
+            })
+            tryVerify(() => view.transitionActive && view.transitionAnimating, 600)
+            compare(view.transitionReverse, false)
+            compare(view.transitionUseRaw, true)
+            wait(120)
+            const mid = grabImage(view)
+            tryVerify(() => !view.transitionActive && !view.transitionAnimating, 1500)
+            wait(60)
+            const steady = grabImage(view)
+            verify(!mid.equals(steady))
+            compare(view.holdingRaw, false)
+
+            // Trigger reverse ASCII -> Normal
+            const nonce2 = String(Date.now() + 1)
+            host.cfg = Object.assign({}, host.cfg, {
+                TransitionMode: 3,
+                TransitionNonce: nonce2
+            })
+            tryVerify(() => view.transitionActive && view.transitionReverse, 600)
+            tryVerify(() => view.holdingRaw && !view.transitionActive, 1500)
+            wait(60)
+            const rawStill = grabImage(view)
+            verify(!rawStill.equals(steady))
+
+            // Rapid re-toggle back from holdingRaw -> ASCII
+            const nonce3 = String(Date.now() + 2)
+            host.cfg = Object.assign({}, host.cfg, {
+                TransitionMode: 1,
+                TransitionNonce: nonce3
+            })
+            tryVerify(() => view.transitionActive && !view.transitionReverse, 600)
+            tryVerify(() => !view.transitionActive && !view.holdingRaw, 1500)
+        }
+
+        function test_asciiToAsciiSwitch_data() {
+            return [
+                { tag: "focus-zoom", style: 0 },
+                { tag: "quadtree-shatter", style: 1 }
+            ]
+        }
+
+        function test_asciiToAsciiSwitch(data) {
+            const view = mountView({ TransitionStyle: data.style })
+            tryVerify(() => view.hasRenderedMedia, 800)
+            wait(100)
+            const before = grabImage(view)
+            compare(view.transitionActive, false)
+
+            // Switch to another image bundled in assets
+            const imgB = Qt.resolvedUrl("../../contents/assets/dense.png").toString()
+            host.cfg = Object.assign({}, host.cfg, { MediaFile: imgB })
+            tryVerify(() => view.transitionActive && view.transitionUseFrozen, 800)
+            wait(180)
+            const mid = grabImage(view)
+            tryVerify(() => !view.transitionActive, 1500)
+            wait(80)
+            const after = grabImage(view)
+            verify(!before.equals(after))
+            verify(!mid.equals(before))
+            verify(!mid.equals(after))
+        }
+
+        function test_disabledTransition() {
+            const view = mountView({ Transition: false })
+            tryVerify(() => view.hasRenderedMedia, 800)
+            wait(80)
+            const imgB = Qt.resolvedUrl("../../contents/assets/classic.png").toString()
+            host.cfg = Object.assign({}, host.cfg, { MediaFile: imgB })
+            wait(150)
+            compare(view.transitionActive, false)
+        }
+    }
+}

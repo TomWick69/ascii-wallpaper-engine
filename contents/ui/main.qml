@@ -15,6 +15,7 @@ WallpaperItem {
         sourceComponent: AsciiView {
             config: wallpaper.settings
             paused: !wallpaper.visible || coverage.suspended
+            opaque: wallpaper.opacity >= 1
         }
     }
 
