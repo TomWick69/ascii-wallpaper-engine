@@ -6,22 +6,20 @@ layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
     float levels;
+    vec2 gridSize;
+    vec2 cellUv;      // one cell in texture coordinates
+    float lodBias;    // picks the mip level matching oversized cells
+    float inverted;   // 1: dark ink on light paper
     float ditherMode;
     float ditherStrength;
     float edgeStrength;
     float contrast;
     float brightness;
     float invGamma;
-    float colorMode;
-    vec4 foreground;
-    vec4 background;
-    vec2 gridSize;
-    vec2 invGridSize;
 };
 layout(binding = 1) uniform sampler2D media;
 layout(binding = 2) uniform sampler2D ink;
 
-// BEGIN SHARED: identical in ascii.frag and transition.frag, see tools/verify.py
 const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
 
 vec3 toLinear(vec3 c) {
@@ -46,13 +44,16 @@ float bayerThreshold(vec2 cell) {
     return (rank + 0.5) * (1.0 / 16.0) - 0.5;
 }
 
-float table(float x, float y) {
-    vec2 fixedPoint = texture(ink, vec2(x, y)).rg;
+vec4 table(float x, float row) {
+    return texture(ink, vec2((x + 0.5) / 256.0, (row + 0.5) / 5.0));
+}
+
+float unpack(vec4 fixedPoint) {
     return (fixedPoint.r * 65280.0 + fixedPoint.g * 255.0) / 65535.0;
 }
 
-float inkOf(float index) {
-    return table((index + 0.5) / 256.0, 0.75);
+vec3 light(vec2 uv) {
+    return toLinear(texture(media, uv, lodBias).rgb);
 }
 
 vec3 adjust(vec3 linearRgb) {
@@ -60,92 +61,82 @@ vec3 adjust(vec3 linearRgb) {
     return abs(invGamma - 1.0) > 1e-4 ? pow(rgb, vec3(invGamma)) : rgb;
 }
 
-// Text can only emit as much light as its densest glyph has ink. Follow the
-// picture closely in shadows and midtones and compress the highlights to fit.
-// A ramp ending in a full block has nothing to compress.
-float expose(float x, float peak) {
-    float k = 2.4 * (1.0 - peak);
-    return k < 0.01 ? x * peak : peak * (1.0 - exp(-k * x)) / (1.0 - exp(-k));
-}
-
-// Choose a glyph and its color so that ink * color + (1 - ink) * background
-// averages to the light of the source cell. A stroke >= 0 forces an edge glyph.
-void mapCell(vec3 rgb, float dither, float stroke, out vec3 color, out float index) {
-    float peak = inkOf(levels - 1.0);
-    vec3 target = toLinear(rgb);
-    vec3 paper = toLinear(background.rgb);
-
-    if (colorMode > 0.5) {
-        // Fixed ink: density is the only variable. Dark ink on light paper
-        // needs density where the picture is dark.
-        float light = dot(target, luma);
-        float density = dot(toLinear(foreground.rgb), luma) < dot(paper, luma)
-                        ? 1.0 - sqrt(light) : expose(light, peak) / peak;
-        float level = table((sqrt(density) * 255.0 + 0.5) / 256.0, 0.25);
-        color = rgb;
-        index = stroke < 0.0 ? clamp(floor(level * (levels - 1.0) + dither + 0.5), 0.0, levels - 1.0)
-                             : levels + stroke;
-        return;
-    }
-
-    // "need" is the ink required if the glyph used the purest possible color.
-    vec3 delta = target - paper;
-    vec3 room = mix(max(paper, 1e-4), max(1.0 - paper, 1e-4), step(0.0, delta));
-    vec3 ratio = abs(delta) / room;
-    float need = clamp(max(ratio.r, max(ratio.g, ratio.b)), 0.0, 1.0);
-    float wanted = expose(need, peak);
-    color = background.rgb;
-    index = 0.0;
-    if (wanted < 0.0008)
-        return;
-    // Share the brightness between density and color, then let the color
-    // absorb the rounding to a real glyph.
-    float level = table((pow(wanted / peak, 0.2) * 255.0 + 0.5) / 256.0, 0.25);
-    index = stroke < 0.0 ? clamp(floor(level * (levels - 1.0) + dither + 0.5), 1.0, levels - 1.0)
-                         : levels + stroke;
-    float strength = min(1.0, wanted / max(inkOf(index), 1e-3));
-    color = clamp(toDisplay(paper + delta / need * strength), 0.0, 1.0);
-}
-// END SHARED
-
-vec3 light(vec2 uv) {
-    return toLinear(texture(media, uv).rgb);
+// How much ink a spot deserves, 0 to 1. Even steps look evenly spaced.
+float tone(vec3 linearRgb) {
+    vec3 rgb = adjust(linearRgb);
+    float l = sqrt(dot(rgb * rgb, luma));
+    return inverted > 0.5 ? 1.0 - l : l;
 }
 
 void main() {
     vec2 cell = floor(qt_TexCoord0 * gridSize);
-    vec2 uv = (cell + 0.5) * invGridSize;
+    vec2 uv = (cell + 0.5) * cellUv;
 
     // 2x4 square sub-texels cover the 1:2 cell exactly. Average light, not
     // display values, so fine bright detail keeps its energy.
-    vec2 x = vec2(0.25 * invGridSize.x, 0.0);
-    vec2 y1 = vec2(0.0, 0.125 * invGridSize.y);
+    vec2 x = vec2(0.25 * cellUv.x, 0.0);
+    vec2 y1 = vec2(0.0, 0.125 * cellUv.y);
     vec2 y3 = 3.0 * y1;
-    vec3 tl = light(uv - x - y3) + light(uv - x - y1);
-    vec3 tr = light(uv + x - y3) + light(uv + x - y1);
-    vec3 bl = light(uv - x + y1) + light(uv - x + y3);
-    vec3 br = light(uv + x + y1) + light(uv + x + y3);
-    vec3 rgb = adjust((tl + tr + bl + br) * 0.125);
+    vec3 s0 = light(uv - x - y3), s1 = light(uv + x - y3);
+    vec3 s2 = light(uv - x - y1), s3 = light(uv + x - y1);
+    vec3 s4 = light(uv - x + y1), s5 = light(uv + x + y1);
+    vec3 s6 = light(uv - x + y3), s7 = light(uv + x + y3);
+    vec3 mean = (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7) * 0.125;
 
-    float stroke = -1.0;
+    vec4 a = vec4(tone(s0), tone(s1), tone(s2), tone(s3));
+    vec4 b = vec4(tone(s4), tone(s5), tone(s6), tone(s7));
+    float density = tone(mean);
+    if (ditherMode > 0.5)
+        density = max(0.0, density + bayerThreshold(cell) * ditherStrength * density / levels);
+
+    float index = -1.0;
     if (edgeStrength > 0.0) {
         // Within-cell gradient of perceived brightness.
-        vec4 q = sqrt(0.5 * vec4(dot(tl, luma), dot(tr, luma), dot(bl, luma), dot(br, luma)));
-        vec2 g = vec2(q.y + q.w - q.x - q.z, q.z + q.w - q.x - q.y) * 0.5;
-        if (dot(g, g) * edgeStrength > 0.3025) {
+        vec2 g = vec2(a.y + a.w + b.y + b.w - a.x - a.z - b.x - b.z,
+                      b.x + b.y + b.z + b.w - a.x - a.y - a.z - a.w) * 0.25;
+        if (dot(g, g) * edgeStrength > 0.09) {
             // The stroke follows the tangent. Correct for 1:2 cell spacing.
             g.y *= 0.5;
-            vec2 a = abs(g);
-            stroke = g.x * g.y > 0.0 ? 0.0 : 1.0;
-            if (a.x > 2.4142 * a.y) stroke = 2.0;
-            if (a.y > 2.4142 * a.x) stroke = 3.0;
+            vec2 m = abs(g);
+            index = levels + (g.x * g.y > 0.0 ? 0.0 : 1.0);
+            if (m.x > 2.4142 * m.y) index = levels + 2.0;
+            if (m.y > 2.4142 * m.x) index = levels + 3.0;
         }
     }
 
-    vec3 color;
-    float index;
-    mapCell(rgb, ditherMode > 0.5 ? bayerThreshold(cell) * ditherStrength : 0.0, stroke, color, index);
+    if (index < 0.0) {
+        // Among the glyphs with about the right amount of ink, take the one
+        // whose strokes sit where the picture is bright within this cell.
+        float peak = unpack(table(levels - 1.0, 1.0));
+        float middle = floor(unpack(table(floor(sqrt(density) * 255.0 + 0.5), 0.0)) * (levels - 1.0) + 0.5);
+        float reach = levels > 20.0 ? 10.0 : 1.0;
+        vec4 wantA = peak * max(vec4(0.0), density + 1.5 * (a - density));
+        vec4 wantB = peak * max(vec4(0.0), density + 1.5 * (b - density));
+        // Flat areas have no shape to follow: walk along the plain ramp there.
+        vec4 fa = a - density;
+        vec4 fb = b - density;
+        float flatness = 1.0 - smoothstep(0.004, 0.05, dot(fa, fa) + dot(fb, fb));
+        float best = 1e9;
+        index = middle;
+        for (int i = -10; i <= 10; ++i) {
+            float candidate = middle + float(i);
+            if (abs(float(i)) > reach || candidate < 0.0 || candidate > levels - 1.0)
+                continue;
+            vec3 r0 = table(candidate, 2.0).rgb;
+            vec3 r1 = table(candidate, 3.0).rgb;
+            vec3 r2 = table(candidate, 4.0).rgb;
+            vec4 da = vec4(r0, r1.r) - wantA;
+            vec4 db = vec4(r1.gb, r2.rg) - wantB;
+            float drift = dot(da + db, vec4(0.125));
+            float cost = dot(da, da) + dot(db, db) + 24.0 * drift * drift
+                         + flatness * (0.2 * abs(float(i)) + 4.0 * (1.0 - r2.b));
+            if (cost < best) {
+                best = cost;
+                index = candidate;
+            }
+        }
+    }
 
     // This intermediate RGBA8 target stores data. Blending is disabled.
-    fragColor = vec4(color, index * (1.0 / 255.0));
+    fragColor = vec4(adjust(mean), index * (1.0 / 255.0));
 }

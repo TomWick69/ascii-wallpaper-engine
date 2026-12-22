@@ -25,6 +25,7 @@ ColumnLayout {
     property alias cfg_Theme: theme.currentIndex
     property alias cfg_Foreground: foreground.color
     property alias cfg_Background: paperButton.color
+    property alias cfg_TileFill: tileFill.value
     property alias cfg_Contrast: contrast.value
     property alias cfg_Brightness: brightness.value
     property alias cfg_Gamma: gamma.value
@@ -173,12 +174,12 @@ ColumnLayout {
         Controls.ComboBox {
             id: transitionStyle
             Kirigami.FormData.label: "Transition style:"
-            model: ["Focus zoom (video)", "Quadtree shatter"]
+            model: ["Resolution build-up", "Quadtree shatter"]
             enabled: transitionToggle.checked
         }
         Scale {
             id: transitionDuration
-            Kirigami.FormData.label: "Transition speed:"
+            Kirigami.FormData.label: "Transition time:"
             from: 0.6
             to: 3.5
             step: 0.1
@@ -273,6 +274,11 @@ ColumnLayout {
                 showAlphaChannel: false
                 onAccepted: theme.currentIndex = 0
             }
+        }
+        Scale {
+            id: tileFill
+            Kirigami.FormData.label: "Picture behind text:"
+            zeroLabel: "Off"
         }
         Scale { id: contrast; Kirigami.FormData.label: "Contrast:"; to: 3 }
         Scale { id: brightness; Kirigami.FormData.label: "Brightness:"; from: -1 }

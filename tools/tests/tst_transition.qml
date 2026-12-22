@@ -150,6 +150,31 @@ Item {
             verify(worst <= 3, "difference " + worst)
         }
 
+        function test_startsWithLargeSharpCharacters_data() {
+            return [{ tag: "resolution-build-up", style: 0 }, { tag: "quadtree-shatter", style: 1 }]
+        }
+
+        // The oversized characters must not be a blurry blow-up of small ones.
+        function test_startsWithLargeSharpCharacters(data) {
+            const view = mountView({
+                TransitionStyle: data.style, CellSize: 4, ColorMode: 1, TileFill: 0,
+                TransitionMode: 1, TransitionNonce: String(Date.now()), TransitionDuration: 5
+            })
+            tryVerify(() => view.transitionAnimating, 1500)
+            view.transitionAnimating = false
+            view.transitionProgress = data.style ? 0.3 : 0.99 / (view.transitionSteps + 1)
+            wait(80)
+            const early = grabImage(view)
+            let sharp = 0
+            for (let y = 1; y < scene.height; y += 3) {
+                for (let x = 1; x < scene.width - 1; ++x) {
+                    if (Math.abs(early.green(x + 1, y) - early.green(x, y)) > 150)
+                        ++sharp
+                }
+            }
+            verify(sharp > 500, "only " + sharp + " sharp edges")
+        }
+
         // Turning ASCII back on while it is still fading out names the previous
         // picture, which then loads in the background.
         function test_startsOncePreviousPictureLoaded() {

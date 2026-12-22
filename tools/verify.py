@@ -29,8 +29,8 @@ def check_config():
 def check_shared_shader_code():
     """GLSL has no portable include here, so make sure the copies agree."""
     blocks = [re.search(r"// BEGIN SHARED.*?// END SHARED", (UI / "shaders" / name).read_text(), re.S)[0]
-              for name in ("ascii.frag", "transition.frag")]
-    assert blocks[0] == blocks[1], "Shared tone mapping differs between shaders"
+              for name in ("glyphs.frag", "glyphs_pond.frag", "transition.frag")]
+    assert len(set(blocks)) == 1, "Shared coloring code differs between shaders"
 
 
 def check_atlases():
@@ -40,15 +40,18 @@ def check_atlases():
     for name, levels in zip(("classic", "dense", "blocks", "directional"), counts):
         with Image.open(ROOT / f"contents/assets/{name}.png") as image:
             strip = image.convert("L")
-        assert strip.size == ((levels + 4) * 32, 64), f"{name}: {strip.size}"
-        ink = [ImageStat.Stat(strip.crop((x, 0, x + 32, 64))).mean[0] / 255
-               for x in range(0, strip.width, 32)]
+        assert strip.size == ((levels + 4) * 64, 128), f"{name}: {strip.size}"
+        ink = [ImageStat.Stat(strip.crop((x, 0, x + 64, 128))).mean[0] / 255
+               for x in range(0, strip.width, 64)]
         assert ink[0] == 0 and ink[:levels] == sorted(ink[:levels]), f"{name} is not sorted by ink"
         with Image.open(ROOT / f"contents/assets/{name}_ink.png") as image:
             table = image.convert("RGB")
         for i, value in enumerate(ink):
-            high, low, _ = table.getpixel((i, 1))
+            high, low, peak = table.getpixel((i, 1))
             assert abs((high * 256 + low) / 65535 - value) < 0.002, f"{name}: stale ink table"
+            assert abs(peak / 255 - ink[max(i, levels - 1)]) < 0.004, f"{name}: stale ink table"
+            shape = [c for row in (2, 3, 4) for c in table.getpixel((i, row))][:8]
+            assert abs(sum(shape) / 8 / 255 - value) < 0.004, f"{name}: stale glyph shapes"
 
 
 def correlation(a, b):
@@ -133,7 +136,7 @@ def main():
             score = correlation(source, sample)
             print(f"  {name}: {score:.3f} correlation with the source picture")
             assert score > 0.9, f"{name} no longer resembles the picture"
-        for name, sample, least in zip(("classic", "dense", "blocks"), colors, (0.5, 0.5, 0.7)):
+        for name, sample, least in zip(("classic", "dense", "blocks"), colors, (0.8, 0.8, 0.9)):
             kept = ImageStat.Stat(sample.convert("L")).mean[0] / ImageStat.Stat(source.convert("L")).mean[0]
             print(f"  {name}: keeps {kept:.0%} of the displayed brightness")
             assert kept > least, f"{name} is too dark"

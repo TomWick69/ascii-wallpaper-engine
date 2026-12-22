@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Bake horizontal glyph strips plus the ink tables that calibrate them.
 
-NAME.png      One 32x64 tile per brightness level, sorted by how much ink each
+NAME.png      One 64x128 tile per brightness level, sorted by how much ink each
               glyph really has, followed by four edge strokes. Qt scales the
-              strip to the exact cell size while loading it.
-NAME_ink.png  256x2 lookup table, 16 bit values split over red and green.
+              strip to the exact cell size while loading it. Transitions use
+              it unscaled for their oversized glyphs.
+NAME_ink.png  256x5 lookup table.
               Row 0: relative brightness (square root spaced) -> level.
               Row 1: tile index -> ink coverage.
+              Both are 16 bit values split over red and green. Blue of row 1
+              is the ink of the ramp's densest glyph, or of the edge stroke.
+              Rows 2-4: tile index -> the shape of its glyph, as the ink in
+              each of 2x4 sub-cells, reading order, three per row. The ninth
+              value is 1 for glyphs that also suit flat areas.
 """
 import argparse
 from pathlib import Path
@@ -17,18 +23,16 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 ASSETS = Path(__file__).resolve().parents[1] / "contents/assets"
 RAMPS = {
     "classic": " .:-=+*#%@",
-    "dense": "".join(
-        chr(c) for c in range(32, 127) if chr(c) not in "`'\"_/\\<>|()[]{}"
-    ),
+    "dense": "".join(chr(c) for c in range(32, 127)),
     "blocks": " ░▒▓█",
     "directional": " _-/\\|",
 }
 WEIGHTS = {"classic": "Bold", "dense": "Black", "directional": "Black"}
 EDGES = "/\\|-"
-WIDTH, HEIGHT = 32, 64
-SCALE = 4               # supersampling while drawing
+WIDTH, HEIGHT = 64, 128
+SCALE = 3               # supersampling while drawing
 FILL = 0.95             # share of the tile height covered by the tallest glyph
-EDGE_WIDTH = 5.0        # stroke width in tile pixels
+EDGE_WIDTH = 10.0       # stroke width in tile pixels
 THICKEN = {"dense": 0.5}
 
 
@@ -45,7 +49,7 @@ def shade_tile(level):
     """Font-independent, seamless 0/25/50/75/100% coverage."""
     order = ((0, 2), (3, 1))
     tile = Image.new("L", (WIDTH, HEIGHT))
-    tile.putdata([255 * (order[(y // 8) % 2][(x // 8) % 2] < level)
+    tile.putdata([255 * (order[(y // 16) % 2][(x // 16) % 2] < level)
                   for y in range(HEIGHT) for x in range(WIDTH)])
     return tile
 
@@ -93,12 +97,23 @@ def font_tiles(font_path, chars, thicken):
         body = canvas[char].crop((0, top, w, bottom)).resize((w, ink), Image.Resampling.BICUBIC)
         tile.paste(body, (0, (h - ink) // 2))
         if thicken:
-            tile = Image.blend(tile, tile.filter(ImageFilter.MaxFilter(2 * SCALE + 1)), thicken)
+            tile = Image.blend(tile, tile.filter(ImageFilter.MaxFilter(4 * SCALE + 1)), thicken)
         tiles.append((char, tile.resize((WIDTH, HEIGHT), Image.Resampling.BOX)))
     return tiles
 
 
-def ink_table(covers, levels):
+def plain(char, name):
+    """Brackets and quotes only look right where they follow a contour."""
+    return name != "dense" or char.isalnum() or char in " .:-=+*#%&@$"
+
+
+def shape(tile):
+    w, h = WIDTH // 2, HEIGHT // 4
+    return [coverage(tile.crop((x * w, y * h, (x + 1) * w, (y + 1) * h)))
+            for y in range(4) for x in range(2)]
+
+
+def ink_table(covers, levels, shapes):
     """Invert the measured coverage so brightness maps to it linearly."""
     rows = [[], []]
     peak = covers[levels - 1]
@@ -109,11 +124,15 @@ def ink_table(covers, levels):
         position = level - 1 + (min(1.0, (target - low) / (high - low)) if high > low else 1.0)
         rows[0].append(position / (levels - 1))
         rows[1].append(covers[x] if x < len(covers) else 0.0)
-    table = Image.new("RGB", (256, 2))
+    table = Image.new("RGB", (256, 5))
     for y, row in enumerate(rows):
         for x, value in enumerate(row):
             fixed = round(value * 65535)
-            table.putpixel((x, y), (fixed >> 8, fixed & 255, 0))
+            peak = covers[max(x, levels - 1)] if x < len(covers) else 0.0
+            table.putpixel((x, y), (fixed >> 8, fixed & 255, round(255 * peak) if y else 0))
+    for x, cells in enumerate(shapes):
+        for row in range(3):
+            table.putpixel((x, 2 + row), tuple(round(255 * c) for c in cells[3 * row:3 * row + 3]))
     return table
 
 
@@ -139,8 +158,8 @@ def main():
         for i, (_, tile) in enumerate(tiles):
             strip.paste(tile, (i * WIDTH, 0))
         strip.convert("RGB").save(args.output / f"{name}.png", optimize=True)
-        ink_table(covers, levels).save(args.output / f"{name}_ink.png", optimize=True)
-        print(f"{name}: {levels} levels + {len(EDGES)} edges, ink up to {covers[levels - 1]:.2f}"
+        ink_table(covers, levels, [shape(tile) + [float(plain(char, name))] for char, tile in tiles]).save(args.output / f"{name}_ink.png", optimize=True)
+        print(f"{name}: {levels} levels + {len(EDGES)} edges, ink up to {covers[levels - 1]:.3f}, edges {sum(covers[levels:]) / len(EDGES):.3f}"
               f" ({source})\n  {''.join(char for char, _ in tiles[:levels])}")
 
 

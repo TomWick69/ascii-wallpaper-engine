@@ -7,8 +7,9 @@ A native KDE Plasma 6 wallpaper plugin that turns local images and looping video
 ## Features
 
 - **Images and looping video** — Works with PNG, JPEG, WebP, MP4, MKV, WebM, and MOV using centered aspect-fill cropping. Photos follow their EXIF rotation. Video is muted by default and uses Qt Multimedia's FFmpeg backend (with hardware decoding when available).
-- **Four character ramps** — Classic ASCII, Dense ASCII (an 80-character heavy monospace ramp), Unicode blocks, and Directional strokes. Characters are ordered by the ink they actually put on screen.
-- **Faithful brightness and color** — Each cell picks the character and color that together give off the same light as the picture underneath, as far as the character's ink allows.
+- **Four character ramps** — Classic ASCII, Dense ASCII (all 95 printable characters in a heavy monospace font), Unicode blocks, and Directional strokes. Characters are ordered by the ink they actually put on screen.
+- **Close to the picture** — Each cell picks the character whose shape best matches the detail underneath, and sits it on a tile tinted with the picture's own color. Together they give off the same light as the picture. *Picture behind text* sets how strong the tint is; at zero only the characters remain.
+- **Animated transitions** — *Resolution build-up* sweeps the new wallpaper in with huge scrambling characters, then halves their size step by step until the full picture is there. *Quadtree shatter* breaks large characters into quarters at random. Both also play backwards when switching to a normal wallpaper.
 - **Dithering and edge tracing** — Optional Bayer 4×4 or 8×8 ordered dithering (anchored to cell coordinates so it doesn't shimmer across video frames) plus within-cell 2×2 edge tracing that follows sharp boundaries without painting halos around silhouettes.
 - **Color modes and palettes** — Truecolor, monochrome/custom tint, and dual-tone, with presets for Terminal Green, Amber CRT, Gruvbox, and Catppuccin Mocha, plus contrast, brightness, gamma, and scanline toggles.
 - **Pointer effects** — Optional **Pond wake** simulation: the cursor gently parts the characters and trails a V-shaped wake, left clicks drop round ripples, and every wave catches the light before it fades out. It runs at the same speed at any FPS limit. Cursor repulsion, spotlight glow, and left-click ripples are separate options. Hover and click events pass straight through to Folder View desktop icons.
@@ -58,7 +59,7 @@ gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell \
 .
 ├── metadata.json                # Plasma 6 KPackage manifest
 ├── contents/
-│   ├── assets/                  # Baked 32×64 glyph atlases, ink tables, procedural fallback
+│   ├── assets/                  # Baked 64×128 glyph atlases, ink tables, procedural fallback
 │   ├── config/main.xml          # KConfig settings schema and defaults
 │   └── ui/
 │       ├── main.qml             # WallpaperItem entry point
@@ -107,7 +108,7 @@ done
 
 ## Custom Monospace Fonts
 
-The bundled atlases are baked from `Noto Sans Mono` (`Bold` for Classic, `Black` for Dense/Directional). Unicode block shades are generated procedurally so they don't depend on font coverage. Every atlas comes with a small `*_ink.png` table holding the measured ink of each character, which the shaders use to match brightness, so keep the pair together. You can rebake the atlases with any monospace font:
+The bundled atlases are baked from `Noto Sans Mono` (`Bold` for Classic, `Black` for Dense/Directional). Unicode block shades are generated procedurally so they don't depend on font coverage. Every atlas comes with a small `*_ink.png` table holding the measured ink and shape of each character, which the shaders use to match the picture, so keep the pair together. You can rebake the atlases with any monospace font:
 
 ```sh
 python3 tools/generate_atlas.py --font "$(fc-match -f '%{file}' monospace)"
@@ -119,10 +120,10 @@ Run `python3 tools/generate_atlas.py` with no arguments to restore the defaults.
 ## How It Renders
 
 1. Images are decoded at just the size the character grid needs. `ShaderEffectSource` captures the cropped image at 2×4 samples per character (3×6 for video, which is then averaged down).
-2. `ascii.frag` runs at grid resolution: it averages each cell in linear light, applies contrast/brightness/gamma, then uses the ink table to choose a character and a color that together match the cell's brightness. Ordered dithering and edge tracing are optional. It packs RGB + glyph index into an unblended RGBA8 texture.
+2. `ascii.frag` runs at grid resolution: it averages each cell in linear light, applies contrast/brightness/gamma, then uses the ink table to find the characters with about the right amount of ink and picks the one whose strokes sit where the cell is bright. Ordered dithering and edge tracing are optional. It packs RGB + glyph index into an unblended RGBA8 texture.
 3. When Pond Wake is active, `pond.frag` steps a damped 2D wave equation by the time that really passed, `drift.frag` moves the characters parted by the pointer with an exact damped spring step, and `reach.frag` combines both into one displacement per character. All buffers detach once the wake settles.
-4. `glyphs.frag` is the only pass that runs at full screen resolution. It looks up the glyph from the baked atlas, blends it in linear light, and applies color mode, pointer effects, and optional scanlines. `glyphs_pond.frag` replaces it while a wake is moving, shades the waves, and looks at neighboring characters only where one can reach the pixel.
-5. `transition.frag` blends between two wallpapers. The full-resolution picture is only loaded while a transition from or to the normal wallpaper needs it.
+4. `glyphs.frag` is the only pass that runs at full screen resolution. It looks up the glyph from the baked atlas, splits the cell's color between the glyph and the tile behind it, blends them in linear light, and applies color mode, pointer effects, and optional scanlines. `glyphs_pond.frag` replaces it while a wake is moving, shades the waves, and looks at neighboring characters only where one can reach the pixel.
+5. `transition.frag` draws the new wallpaper over the old one. During a transition `ascii.frag` also analyzes the picture on grids 2, 4, 8, and 16 times as coarse, and the atlas is loaded at full size so the oversized characters stay sharp. All of that, and the full-resolution picture for the normal wallpaper, is released when the transition ends.
 
 ## Troubleshooting
 

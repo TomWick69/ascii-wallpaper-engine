@@ -7,6 +7,9 @@ layout(std140, binding = 0) uniform buf {
     float qt_Opacity;
     float invColumns;
     float tileInset;
+    float levels;
+    float tileFill;
+    float inverted;
     float colorMode;
     float scanlines;
     vec4 foreground;
@@ -34,6 +37,7 @@ layout(binding = 1) uniform sampler2D cells;
 layout(binding = 2) uniform sampler2D atlas;
 layout(binding = 3) uniform sampler2D offsets;
 layout(binding = 4) uniform sampler2D water;
+layout(binding = 5) uniform sampler2D ink;
 
 float coverage(vec2 local, float code) {
     if (code <= 0.0)
@@ -51,9 +55,9 @@ bool covers(vec2 local) {
 }
 
 // Draw the glyph living in a neighboring cell if it drifted over this pixel.
-void visit(vec2 neighbor, vec2 tile, vec2 frac, inout float ink, inout vec4 data) {
+void visit(vec2 neighbor, vec2 tile, vec2 frac, inout float strokes, inout vec4 data) {
     vec2 home = tile + neighbor;
-    if (ink >= 1.0 || any(lessThan(home, vec2(0.0))) || any(greaterThanEqual(home, gridSize)))
+    if (strokes >= 1.0 || any(lessThan(home, vec2(0.0))) || any(greaterThanEqual(home, gridSize)))
         return;
     vec2 center = (home + 0.5) * invGridSize;
     vec2 local = frac - neighbor - texture(offsets, center).xy * pondAmount;
@@ -61,11 +65,59 @@ void visit(vec2 neighbor, vec2 tile, vec2 frac, inout float ink, inout vec4 data
         return;
     vec4 glyph = texture(cells, center);
     float alpha = coverage(local, glyph.a);
-    if (alpha > ink) {
-        ink = alpha;
+    if (alpha > strokes) {
+        strokes = alpha;
         data = glyph;
     }
 }
+
+// BEGIN SHARED: identical in glyphs, glyphs_pond and transition.frag
+// Tint the background towards a color. On light paper mix display values, where
+// a little light goes a long way. It would otherwise wash out the dark tones.
+vec3 tint(vec3 from, vec3 to, float amount) {
+    if (inverted < 0.5)
+        return mix(from, to, amount);
+    vec3 shade = mix(sqrt(from), sqrt(to), amount);
+    return shade * shade;
+}
+
+// Split a cell's color between its tile and its glyph, so that together they
+// average to the picture. Works on light (gamma 2), not display values.
+void paint(vec4 data, out vec3 paper, out vec3 text) {
+    vec3 empty = background.rgb * background.rgb;
+    vec3 full = foreground.rgb * foreground.rgb;
+    vec3 picture = data.rgb * data.rgb;
+    float light = dot(picture, vec3(0.2126, 0.7152, 0.0722));
+    float tone = sqrt(light);
+    if (inverted > 0.5) {
+        light = 1.0 - light;
+        tone = 1.0 - tone;
+    }
+
+    float fill = tileFill * mix(0.92, 0.42, smoothstep(0.05, 0.8, tone));
+    if (colorMode > 1.5) {
+        paper = tint(empty, picture, 0.55 * fill);
+        text = full;
+        return;
+    }
+
+    // The table holds the ink of the ramp's densest glyph, or of this stroke.
+    float index = floor(data.a * 255.0 + 0.5);
+    float cover = texture(ink, vec2((index + 0.5) / 256.0, 1.5 / 5.0)).b;
+    cover = clamp(index < levels ? cover * tone : cover, 0.02, 0.98);
+
+    bool truecolor = colorMode < 0.5;
+    vec3 target = truecolor ? picture : mix(empty, full, light);
+    vec3 darkest = truecolor ? vec3(0.0) : min(empty, full);
+    vec3 brightest = truecolor ? vec3(1.0) : max(empty, full);
+    paper = tint(empty, target, fill);
+    // Thin glyphs cannot carry all of a strong color. Leave more to the tile.
+    vec3 limit = tint(empty, target, 0.85 * tileFill);
+    paper = max(paper, min((target - cover * brightest) / (1.0 - cover), limit));
+    paper = min(paper, max((target - cover * darkest) / (1.0 - cover), limit));
+    text = clamp((target - (1.0 - cover) * paper) / cover, darkest, brightest);
+}
+// END SHARED
 
 void main() {
     vec2 pixel = qt_TexCoord0 * resolution;
@@ -105,7 +157,7 @@ void main() {
     vec4 homeData = texture(cells, uv);
     vec4 data = homeData;
     float lit = 0.0;
-    float ink = 0.0;
+    float strokes = 0.0;
 
     // Each glyph keeps its original shape, index and color. offInfo.xy is this
     // cell's displacement, zw the largest one in its 3x3 neighborhood. Where
@@ -115,7 +167,7 @@ void main() {
         offInfo = texture(offsets, uv);
 
     if (offInfo.z + offInfo.w <= 0.0) {
-        ink = coverage(frac, homeData.a);
+        strokes = coverage(frac, homeData.a);
     } else {
         // Light falls from the upper left: slopes facing it brighten, the far
         // side of every ripple darkens. The slope is trimmed as in reach.frag,
@@ -127,7 +179,7 @@ void main() {
 
         vec2 local = frac - offInfo.xy * pondAmount;
         if (covers(local) && all(greaterThanEqual(tile, vec2(0.0))) && all(lessThan(tile, gridSize)))
-            ink = coverage(local, homeData.a);
+            strokes = coverage(local, homeData.a);
 
         // Only glyphs across a border within reach can cover this pixel.
         // Usually that is at most the nearest border on each axis.
@@ -137,41 +189,38 @@ void main() {
         bool nearX = border.x <= reach.x;
         bool nearY = border.y <= reach.y;
         if (nearX)
-            visit(vec2(side.x, 0.0), tile, frac, ink, data);
+            visit(vec2(side.x, 0.0), tile, frac, strokes, data);
         if (nearY)
-            visit(vec2(0.0, side.y), tile, frac, ink, data);
+            visit(vec2(0.0, side.y), tile, frac, strokes, data);
         if (nearX && nearY)
-            visit(side, tile, frac, ink, data);
+            visit(side, tile, frac, strokes, data);
 
         // Right behind the pointer glyphs can travel in from the far side too.
         bool farX = 1.0 - border.x <= reach.x;
         bool farY = 1.0 - border.y <= reach.y;
         if (farX) {
-            visit(vec2(-side.x, 0.0), tile, frac, ink, data);
+            visit(vec2(-side.x, 0.0), tile, frac, strokes, data);
             if (nearY)
-                visit(vec2(-side.x, side.y), tile, frac, ink, data);
+                visit(vec2(-side.x, side.y), tile, frac, strokes, data);
         }
         if (farY) {
-            visit(vec2(0.0, -side.y), tile, frac, ink, data);
+            visit(vec2(0.0, -side.y), tile, frac, strokes, data);
             if (nearX)
-                visit(vec2(side.x, -side.y), tile, frac, ink, data);
+                visit(vec2(side.x, -side.y), tile, frac, strokes, data);
             if (farX)
-                visit(-side, tile, frac, ink, data);
+                visit(-side, tile, frac, strokes, data);
         }
     }
 
-    vec3 bg = colorMode > 1.5 ? mix(background.rgb, homeData.rgb, 0.24) : background.rgb;
-    if (glow > 0.0)
-        bg += glow * vec3(0.02, 0.055, 0.08);
-
-    vec3 fg = colorMode < 0.5 ? data.rgb : foreground.rgb;
-    if (glow > 0.0)
-        fg += glow * (vec3(0.28, 0.48, 0.6) + 0.3 * fg);
-
-    // Blend light instead of display values (gamma 2 is close enough).
-    // Thin antialiased strokes would otherwise lose most of their energy.
-    vec3 paper = bg * bg;
-    vec3 text = fg * fg;
+    vec3 paper;
+    vec3 text;
+    vec3 unused;
+    paint(homeData, paper, unused);
+    paint(data, unused, text);
+    if (glow > 0.0) {
+        paper += glow * (vec3(0.002, 0.008, 0.015) + 0.25 * paper);
+        text += glow * (vec3(0.08, 0.2, 0.3) + 0.5 * text);
+    }
     if (lit != 0.0) {
         // Crests catch a highlight in the picture's own color, and enough of
         // it spills between the letters to show the ring over empty areas.
@@ -179,7 +228,7 @@ void main() {
         text = text * (lit > 0.0 ? 1.0 + 1.5 * lit : 1.0 / (1.0 - 1.6 * lit)) + 0.22 * crest * crest;
         paper += (0.03 + 0.2 * (colorMode < 0.5 ? homeData.rgb * homeData.rgb : text)) * crest;
     }
-    vec3 color = sqrt(min(mix(paper, text, ink), 1.0));
+    vec3 color = sqrt(min(mix(paper, text, strokes), 1.0));
 
     if (scanlines > 0.5)
         color *= 0.95 + 0.05 * cos(pixel.y * 1.5707963);

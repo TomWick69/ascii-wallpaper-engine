@@ -23,8 +23,16 @@ Item {
     readonly property int ramp: Math.max(0, Math.min(3, config.Ramp))
     readonly property string rampName: ["classic", "dense", "blocks", "directional"][ramp]
     // Brightness levels per strip, followed by four edge strokes.
-    readonly property int levels: [10, 80, 5, 6][ramp]
+    readonly property int levels: [10, 95, 5, 6][ramp]
     readonly property int columns: levels + 4
+    // How strongly the picture tints the background behind the characters.
+    readonly property real tileFill: Math.max(0, Math.min(1, Number(config.TileFill ?? 0.7)))
+    // Dark ink on light paper: characters get denser where the picture is dark.
+    readonly property bool inverted: lightness(config.Background)
+        > (config.ColorMode > 0 ? lightness(config.Foreground) : 0.4)
+    function lightness(c: color): real {
+        return 0.2126 * c.r * c.r + 0.7152 * c.g * c.g + 0.0722 * c.b * c.b
+    }
     // Half an atlas texel: keeps displaced glyphs from sampling their neighbors.
     readonly property real tileInset: 0.5 / Math.min(32, cell * dpr)
     readonly property bool repulsionActive: config.Repulsion && config.PushStrength > 0
@@ -37,11 +45,11 @@ Item {
     readonly property var videoItem: videoLoader.item
 
     readonly property bool transitionEnabled: config.Transition !== false
-    readonly property real transitionDurationMs: Math.max(300, Math.min(5000, Number(config.TransitionDuration ?? 1.8) * 1000))
+    readonly property real transitionDurationMs: Math.max(300, Math.min(5000, Number(config.TransitionDuration ?? 2.4) * 1000))
     readonly property string transitionNonce: String(config.TransitionNonce ?? "")
     readonly property int transitionModeCfg: Number(config.TransitionMode ?? 0)
     readonly property string transitionFromCfg: String(config.TransitionFrom ?? "")
-    readonly property real transitionMaxPower: Math.max(1, Math.min(4, Math.round(Math.log2(Math.max(2, grid.height / 12.5)))))
+    readonly property int transitionSteps: Math.max(1, Math.min(4, Math.round(Math.log2(Math.max(2, grid.height / 16)))))
 
     property bool captureQueued: false
     property bool analysisQueued: false
@@ -431,6 +439,7 @@ Item {
         // capture it a bit finer to keep the box filter from skipping pixels.
         textureSize: Qt.size(view.grid.width * (view.video ? 3 : 2),
                              view.grid.height * (view.video ? 6 : 4))
+        mipmap: view.transitionActive
         smooth: true
         live: false
         onTextureSizeChanged: view.requestCapture()
@@ -461,11 +470,10 @@ Item {
         blending: false
         property var media: frame
         property var ink: inkTable
-        property real colorMode: view.config.ColorMode
-        property color foreground: view.config.Foreground
-        property color background: view.config.Background
         property size gridSize: view.grid
-        property size invGridSize: view.invGridSize
+        property size cellUv: view.invGridSize
+        property real lodBias: -8
+        property real inverted: view.inverted ? 1 : 0
         property real levels: view.levels
         property real ditherMode: view.config.DitherMode
         property real ditherStrength: view.config.DitherStrength
@@ -477,9 +485,7 @@ Item {
 
         onGridSizeChanged: view.requestAnalysis()
         onLevelsChanged: view.requestAnalysis()
-        onColorModeChanged: view.requestAnalysis()
-        onForegroundChanged: view.requestAnalysis()
-        onBackgroundChanged: view.requestAnalysis()
+        onInvertedChanged: view.requestAnalysis()
         onDitherModeChanged: view.requestAnalysis()
         onDitherStrengthChanged: view.requestAnalysis()
         onEdgeStrengthChanged: view.requestAnalysis()
@@ -487,6 +493,41 @@ Item {
         onBrightnessChanged: view.requestAnalysis()
         onInvGammaChanged: view.requestAnalysis()
     }
+    // The picture reduced to characters 2, 4, 8 or 16 times as large.
+    component CoarseCells: ShaderEffectSource {
+        id: coarse
+        required property int power
+        readonly property alias effect: reducer
+        visible: false
+        sourceItem: reducer
+        hideSource: true
+        smooth: false
+        textureSize: Qt.size(Math.ceil(view.grid.width / Math.pow(2, power)),
+                             Math.ceil(view.grid.height / Math.pow(2, power)))
+        ShaderEffect {
+            id: reducer
+            width: coarse.textureSize.width
+            height: coarse.textureSize.height
+            blending: false
+            property var media: frame
+            property var ink: inkTable
+            property size gridSize: coarse.textureSize
+            property size cellUv: Qt.size(Math.pow(2, coarse.power) / view.grid.width,
+                                          Math.pow(2, coarse.power) / view.grid.height)
+            // Mip level of "frame" with 2x4 texels per oversized cell.
+            property real lodBias: view.video ? -2.6 : -2
+            property real inverted: view.inverted ? 1 : 0
+            property real levels: view.levels
+            property real ditherMode: 0
+            property real ditherStrength: 0
+            property real edgeStrength: view.config.Sobel ? view.config.EdgeStrength : 0
+            property real contrast: view.config.Contrast
+            property real brightness: view.config.Brightness
+            property real invGamma: 1 / Math.max(view.config.Gamma, 0.1)
+            fragmentShader: "shaders/ascii.frag.qsb"
+        }
+    }
+
     ShaderEffectSource {
         id: cellData
         visible: false
@@ -771,6 +812,10 @@ Item {
             property size invGridSize: view.invGridSize
             property real invColumns: 1 / view.columns
             property real tileInset: view.tileInset
+            property real levels: view.levels
+            property var ink: inkTable
+            property real tileFill: view.tileFill
+            property real inverted: view.inverted ? 1 : 0
             property real colorMode: view.config.ColorMode
             property color foreground: view.config.Foreground
             property color background: view.config.Background
@@ -816,35 +861,48 @@ Item {
             z: 2
             active: view.transitionActive && !view.waitingForBackdrop
             sourceComponent: ShaderEffect {
+                id: transitionEffect
                 anchors.fill: parent
                 blending: true
 
-                property var media: frame
+                readonly property real steps: view.transitionSteps
                 property var cells: cellData
+                property var cells1: coarse1
+                property var cells2: steps > 1 ? coarse2 : coarse1
+                property var cells3: steps > 2 ? coarse3 : coarse1
+                property var cells4: steps > 3 ? coarse4 : coarse1
                 property var atlas: glyphs
-                property var ink: inkTable
+                property var atlasLarge: largeGlyphs
                 property color foreground: view.config.Foreground
                 property color background: view.config.Background
                 property size resolution: Qt.size(width, height)
                 property size gridSize: view.grid
-                property size invGridSize: view.invGridSize
-                property size gridScale: Qt.size(view.grid.width / Math.max(1, width),
-                                                 view.grid.height / Math.max(1, height))
                 property real invColumns: 1 / view.columns
                 property real tileInset: view.tileInset
                 property real levels: view.levels
+                property var ink: inkTable
+                property real tileFill: view.tileFill
+                property real inverted: view.inverted ? 1 : 0
                 property real colorMode: view.config.ColorMode
                 property real scanlines: view.config.Scanlines ? 1 : 0
-                property real contrast: view.config.Contrast
-                property real brightness: view.config.Brightness
-                property real invGamma: 1 / Math.max(view.config.Gamma, 0.1)
-                property real ditherMode: view.config.DitherMode
-                property real ditherStrength: view.config.DitherStrength
                 property real progress: view.transitionReverse ? (1.0 - view.transitionProgress) : view.transitionProgress
                 property real elapsed: view.transitionElapsed
-                property real maxPower: view.transitionMaxPower
-                property real seed: view.transitionSeed
+                property real seed: view.transitionSeed % 97
                 property real transitionStyle: Number(view.config.TransitionStyle ?? 0)
+
+                // The strip at its baked size, so oversized characters stay sharp.
+                Image {
+                    id: largeGlyphs
+                    visible: false
+                    smooth: true
+                    mipmap: true
+                    source: "../assets/" + view.rampName + ".png"
+                }
+                CoarseCells { id: coarse1; power: 1 }
+                CoarseCells { id: coarse2; power: 2; sourceItem: transitionEffect.steps > 1 ? effect : null }
+                CoarseCells { id: coarse3; power: 3; sourceItem: transitionEffect.steps > 2 ? effect : null }
+                CoarseCells { id: coarse4; power: 4; sourceItem: transitionEffect.steps > 3 ? effect : null }
+
                 fragmentShader: "shaders/transition.frag.qsb"
             }
         }

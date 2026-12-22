@@ -142,7 +142,7 @@ Item {
         function test_separation() {
             const original = view.config
             view.config = Object.assign({}, original, {
-                Ramp: 2, Brightness: 1, CellSize: 5, PondRadius: 24, PondStrength: 0.5
+                Ramp: 2, Brightness: 1, TileFill: 0, CellSize: 5, PondRadius: 24, PondStrength: 0.5
             })
             view.paused = false
             folder.active = true
