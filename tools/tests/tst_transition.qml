@@ -150,6 +150,20 @@ Item {
             verify(worst <= 3, "difference " + worst)
         }
 
+        // Turning ASCII back on while it is still fading out names the previous
+        // picture, which then loads in the background.
+        function test_startsOncePreviousPictureLoaded() {
+            const view = mountView({})
+            tryVerify(() => view.hasRenderedMedia, 2000)
+            host.cfg = Object.assign({}, host.cfg, {
+                TransitionMode: 1, TransitionNonce: String(Date.now()),
+                TransitionFrom: Qt.resolvedUrl("../../contents/assets/dense.png").toString()
+            })
+            tryVerify(() => view.transitionActive, 600)
+            tryVerify(() => view.transitionAnimating, 1500)
+            tryVerify(() => !view.transitionActive, 1500)
+        }
+
         // Wallpaper switchers swap to the normal wallpaper plugin on a fixed
         // schedule: 0.85 durations after the trigger, plus 140 ms. Keep to it
         // even when a busy desktop makes every frame slow.

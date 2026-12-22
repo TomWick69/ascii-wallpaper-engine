@@ -131,7 +131,7 @@ Item {
             Qt.callLater(cancelTransition)
     }
     onWaitingForRawChanged: {
-        if (!waitingForRaw && transitionUseRaw && !transitionAnimating)
+        if (!waitingForRaw && !transitionAnimating)
             Qt.callLater(tryBeginTransition)
     }
 
