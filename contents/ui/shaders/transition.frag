@@ -5,16 +5,12 @@ layout(location = 0) out vec4 fragColor;
 layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
-    vec4 foreground;
-    vec4 background;
     vec2 resolution;
     vec2 gridSize;
     float invColumns;
     float tileInset;
     float levels;
-    float tileFill;
     float inverted;
-    float colorMode;
     float scanlines;
     float progress;
     float elapsed;
@@ -31,55 +27,6 @@ layout(binding = 4) uniform sampler2D cells3;
 layout(binding = 5) uniform sampler2D cells4;
 layout(binding = 6) uniform sampler2D atlas;      // scaled to the final cells
 layout(binding = 7) uniform sampler2D atlasLarge; // full size, mipmapped
-layout(binding = 8) uniform sampler2D ink;
-
-// BEGIN SHARED: identical in glyphs, glyphs_pond and transition.frag
-// Tint the background towards a color. On light paper mix display values, where
-// a little light goes a long way. It would otherwise wash out the dark tones.
-vec3 tint(vec3 from, vec3 to, float amount) {
-    if (inverted < 0.5)
-        return mix(from, to, amount);
-    vec3 shade = mix(sqrt(from), sqrt(to), amount);
-    return shade * shade;
-}
-
-// Split a cell's color between its tile and its glyph, so that together they
-// average to the picture. Works on light (gamma 2), not display values.
-void paint(vec4 data, out vec3 paper, out vec3 text) {
-    vec3 empty = background.rgb * background.rgb;
-    vec3 full = foreground.rgb * foreground.rgb;
-    vec3 picture = data.rgb * data.rgb;
-    float light = dot(picture, vec3(0.2126, 0.7152, 0.0722));
-    float tone = sqrt(light);
-    if (inverted > 0.5) {
-        light = 1.0 - light;
-        tone = 1.0 - tone;
-    }
-
-    float fill = tileFill * mix(0.92, 0.42, smoothstep(0.05, 0.8, tone));
-    if (colorMode > 1.5) {
-        paper = tint(empty, picture, 0.55 * fill);
-        text = full;
-        return;
-    }
-
-    // The table holds the ink of the ramp's densest glyph, or of this stroke.
-    float index = floor(data.a * 255.0 + 0.5);
-    float cover = texture(ink, vec2((index + 0.5) / 256.0, 1.5 / 5.0)).b;
-    cover = clamp(index < levels ? cover * tone : cover, 0.02, 0.98);
-
-    bool truecolor = colorMode < 0.5;
-    vec3 target = truecolor ? picture : mix(empty, full, light);
-    vec3 darkest = truecolor ? vec3(0.0) : min(empty, full);
-    vec3 brightest = truecolor ? vec3(1.0) : max(empty, full);
-    paper = tint(empty, target, fill);
-    // Thin glyphs cannot carry all of a strong color. Leave more to the tile.
-    vec3 limit = tint(empty, target, 0.85 * tileFill);
-    paper = max(paper, min((target - cover * brightest) / (1.0 - cover), limit));
-    paper = min(paper, max((target - cover * darkest) / (1.0 - cover), limit));
-    text = clamp((target - (1.0 - cover) * paper) / cover, darkest, brightest);
-}
-// END SHARED
 
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -98,8 +45,9 @@ float valueNoise(vec2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-vec4 fetchCell(vec2 tile, float power) {
-    vec2 uv = (tile + 0.5) / ceil(gridSize / exp2(power));
+// Two rows per cell: 0 holds the glyph's color and index, 1 the tile's color.
+vec4 fetchCell(vec2 tile, float row, float power) {
+    vec2 uv = (tile + vec2(0.5, 0.25 + 0.5 * row)) / ceil(gridSize / exp2(power));
     if (power < 0.5) return texture(cells, uv);
     if (power < 1.5) return texture(cells1, uv);
     if (power < 2.5) return texture(cells2, uv);
@@ -124,7 +72,7 @@ float coverage(vec2 local, float index, float power) {
 vec3 drawCell(vec2 grid, float power, float scramble, float fresh) {
     vec2 scaled = grid / exp2(power);
     vec2 tile = floor(scaled);
-    vec4 data = fetchCell(tile, power);
+    vec4 data = fetchCell(tile, 0.0, power);
     float index = floor(data.a * 255.0 + 0.5);
     float noise = 0.0;
 
@@ -144,9 +92,9 @@ vec3 drawCell(vec2 grid, float power, float scramble, float fresh) {
         }
     }
 
-    vec3 paper;
-    vec3 text;
-    paint(data, paper, text);
+    vec3 text = data.rgb * data.rgb;
+    vec3 paper = fetchCell(tile, 1.0, power).rgb;
+    paper *= paper;
     if (inverted > 0.5) {
         text = mix(text, min(text, 0.45 * paper), noise);
     } else {
@@ -172,8 +120,8 @@ vec4 renderBuildUp(vec2 grid, float u) {
         float age = (u - start) / stage;
         vec2 tile = floor(grid / exp2(power));
         vec2 place = (tile + 0.5) / ceil(gridSize / exp2(power));
-        vec4 data = fetchCell(tile, power);
-        float bright = dot(data.rgb, vec3(0.299, 0.587, 0.114));
+        vec3 average = mix(fetchCell(tile, 1.0, power).rgb, fetchCell(tile, 0.0, power).rgb, 0.4);
+        float bright = dot(average, vec3(0.299, 0.587, 0.114));
         float order = 0.58 * (1.0 - place.x)
                       + 0.26 * valueNoise(place * vec2(9.0, 5.0) + seed)
                       + 0.16 * hash12(tile + seed + power * 11.0)

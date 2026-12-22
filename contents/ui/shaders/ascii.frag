@@ -16,6 +16,10 @@ layout(std140, binding = 0) uniform buf {
     float contrast;
     float brightness;
     float invGamma;
+    float colorMode;
+    float tileFill;   // how strongly the picture tints the background
+    vec4 foreground;
+    vec4 background;
 };
 layout(binding = 1) uniform sampler2D media;
 layout(binding = 2) uniform sampler2D ink;
@@ -68,8 +72,56 @@ float tone(vec3 linearRgb) {
     return inverted > 0.5 ? 1.0 - l : l;
 }
 
+// Tint the background towards a color. On light paper mix display values, where
+// a little light goes a long way. It would otherwise wash out the dark tones.
+vec3 tint(vec3 from, vec3 to, float amount) {
+    if (inverted < 0.5)
+        return mix(from, to, amount);
+    vec3 shade = mix(sqrt(from), sqrt(to), amount);
+    return shade * shade;
+}
+
+// Split a cell's color between its tile and its glyph, so that together they
+// average to the picture. Works on light (gamma 2), not display values.
+void paint(vec3 rgb, float index, out vec3 paper, out vec3 text) {
+    vec3 empty = background.rgb * background.rgb;
+    vec3 full = foreground.rgb * foreground.rgb;
+    vec3 picture = rgb * rgb;
+    float bright = dot(picture, luma);
+    float amount = sqrt(bright);
+    if (inverted > 0.5) {
+        bright = 1.0 - bright;
+        amount = 1.0 - amount;
+    }
+
+    float fill = tileFill * mix(0.92, 0.42, smoothstep(0.05, 0.8, amount));
+    if (colorMode > 1.5) {
+        paper = tint(empty, picture, 0.55 * fill);
+        text = full;
+        return;
+    }
+
+    float cover = index < levels ? unpack(table(levels - 1.0, 1.0)) * amount
+                                 : unpack(table(index, 1.0));
+    cover = clamp(cover, 0.02, 0.98);
+    bool truecolor = colorMode < 0.5;
+    vec3 target = truecolor ? picture : mix(empty, full, bright);
+    vec3 darkest = truecolor ? vec3(0.0) : min(empty, full);
+    vec3 brightest = truecolor ? vec3(1.0) : max(empty, full);
+    paper = tint(empty, target, fill);
+    // Thin glyphs cannot carry all of a strong color. Leave more to the tile.
+    vec3 limit = tint(empty, target, 0.85 * tileFill);
+    paper = max(paper, min((target - cover * brightest) / (1.0 - cover), limit));
+    paper = min(paper, max((target - cover * darkest) / (1.0 - cover), limit));
+    text = clamp((target - (1.0 - cover) * paper) / cover, darkest, brightest);
+}
+
 void main() {
-    vec2 cell = floor(qt_TexCoord0 * gridSize);
+    // Two rows per cell: the glyph's color and index, then the tile's color.
+    // Neighboring rows share a cell, which also keeps the mip level steady.
+    vec2 spot = floor(qt_TexCoord0 * vec2(gridSize.x, 2.0 * gridSize.y));
+    vec2 cell = vec2(spot.x, floor(spot.y * 0.5));
+    bool tileRow = spot.y - 2.0 * cell.y > 0.5;
     vec2 uv = (cell + 0.5) * cellUv;
 
     // 2x4 square sub-texels cover the 1:2 cell exactly. Average light, not
@@ -104,6 +156,9 @@ void main() {
         }
     }
 
+    // The tile's color does not depend on which glyph of the ramp it is.
+    if (index < 0.0 && tileRow)
+        index = 0.0;
     if (index < 0.0) {
         // Among the glyphs with about the right amount of ink, take the one
         // whose strokes sit where the picture is bright within this cell.
@@ -118,9 +173,12 @@ void main() {
         float flatness = 1.0 - smoothstep(0.004, 0.05, dot(fa, fa) + dot(fb, fb));
         float best = 1e9;
         index = middle;
-        for (int i = -10; i <= 10; ++i) {
-            float candidate = middle + float(i);
-            if (abs(float(i)) > reach || candidate < 0.0 || candidate > levels - 1.0)
+        for (int i = 0; i <= 20; ++i) {
+            float offset = float(i) - reach;
+            float candidate = middle + offset;
+            if (offset > reach || candidate > levels - 1.0)
+                break;
+            if (candidate < 0.0)
                 continue;
             vec3 r0 = table(candidate, 2.0).rgb;
             vec3 r1 = table(candidate, 3.0).rgb;
@@ -129,7 +187,7 @@ void main() {
             vec4 db = vec4(r1.gb, r2.rg) - wantB;
             float drift = dot(da + db, vec4(0.125));
             float cost = dot(da, da) + dot(db, db) + 24.0 * drift * drift
-                         + flatness * (0.2 * abs(float(i)) + 4.0 * (1.0 - r2.b));
+                         + flatness * (0.2 * abs(offset) + 4.0 * (1.0 - r2.b));
             if (cost < best) {
                 best = cost;
                 index = candidate;
@@ -137,6 +195,9 @@ void main() {
         }
     }
 
+    vec3 paper;
+    vec3 text;
+    paint(adjust(mean), index, paper, text);
     // This intermediate RGBA8 target stores data. Blending is disabled.
-    fragColor = vec4(adjust(mean), index * (1.0 / 255.0));
+    fragColor = tileRow ? vec4(sqrt(paper), 1.0) : vec4(sqrt(text), index * (1.0 / 255.0));
 }

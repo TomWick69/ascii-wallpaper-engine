@@ -462,27 +462,54 @@ Item {
         source: "../assets/" + view.rampName + "_ink.png"
     }
 
-    ShaderEffect {
-        id: analysis
-        visible: false
-        width: view.grid.width
-        height: view.grid.height
+    // Picks a character and its colors for every cell. Two rows of output per
+    // cell: glyph color and index, then tile color. With "power" the cells are
+    // 2, 4, 8 or 16 times as large.
+    component CellAnalysis: ShaderEffect {
+        property int power: 0
+        readonly property real cellScale: Math.pow(2, power)
+        width: gridSize.width
+        height: 2 * gridSize.height
         blending: false
         property var media: frame
         property var ink: inkTable
-        property size gridSize: view.grid
-        property size cellUv: view.invGridSize
-        property real lodBias: -8
+        property size gridSize: Qt.size(Math.ceil(view.grid.width / cellScale),
+                                        Math.ceil(view.grid.height / cellScale))
+        property size cellUv: Qt.size(cellScale / view.grid.width, cellScale / view.grid.height)
+        // Corrects the mip level: "frame" has 2 texels per cell across, 3 for video.
+        property real lodBias: power ? (view.video ? -1.585 : -1) : -8
         property real inverted: view.inverted ? 1 : 0
         property real levels: view.levels
-        property real ditherMode: view.config.DitherMode
+        property real ditherMode: power ? 0 : view.config.DitherMode
         property real ditherStrength: view.config.DitherStrength
         property real edgeStrength: view.config.Sobel ? view.config.EdgeStrength : 0
         property real contrast: view.config.Contrast
         property real brightness: view.config.Brightness
         property real invGamma: 1 / Math.max(view.config.Gamma, 0.1)
+        property real colorMode: view.config.ColorMode
+        property real tileFill: view.tileFill
+        property color foreground: view.config.Foreground
+        property color background: view.config.Background
         fragmentShader: "shaders/ascii.frag.qsb"
+    }
+    component CoarseCells: ShaderEffectSource {
+        id: coarse
+        required property int power
+        readonly property alias effect: reducer
+        visible: false
+        sourceItem: reducer
+        hideSource: true
+        smooth: false
+        textureSize: Qt.size(reducer.width, reducer.height)
+        CellAnalysis {
+            id: reducer
+            power: coarse.power
+        }
+    }
 
+    CellAnalysis {
+        id: analysis
+        visible: false
         onGridSizeChanged: view.requestAnalysis()
         onLevelsChanged: view.requestAnalysis()
         onInvertedChanged: view.requestAnalysis()
@@ -492,40 +519,10 @@ Item {
         onContrastChanged: view.requestAnalysis()
         onBrightnessChanged: view.requestAnalysis()
         onInvGammaChanged: view.requestAnalysis()
-    }
-    // The picture reduced to characters 2, 4, 8 or 16 times as large.
-    component CoarseCells: ShaderEffectSource {
-        id: coarse
-        required property int power
-        readonly property alias effect: reducer
-        visible: false
-        sourceItem: reducer
-        hideSource: true
-        smooth: false
-        textureSize: Qt.size(Math.ceil(view.grid.width / Math.pow(2, power)),
-                             Math.ceil(view.grid.height / Math.pow(2, power)))
-        ShaderEffect {
-            id: reducer
-            width: coarse.textureSize.width
-            height: coarse.textureSize.height
-            blending: false
-            property var media: frame
-            property var ink: inkTable
-            property size gridSize: coarse.textureSize
-            property size cellUv: Qt.size(Math.pow(2, coarse.power) / view.grid.width,
-                                          Math.pow(2, coarse.power) / view.grid.height)
-            // Mip level of "frame" with 2x4 texels per oversized cell.
-            property real lodBias: view.video ? -2.6 : -2
-            property real inverted: view.inverted ? 1 : 0
-            property real levels: view.levels
-            property real ditherMode: 0
-            property real ditherStrength: 0
-            property real edgeStrength: view.config.Sobel ? view.config.EdgeStrength : 0
-            property real contrast: view.config.Contrast
-            property real brightness: view.config.Brightness
-            property real invGamma: 1 / Math.max(view.config.Gamma, 0.1)
-            fragmentShader: "shaders/ascii.frag.qsb"
-        }
+        onColorModeChanged: view.requestAnalysis()
+        onTileFillChanged: view.requestAnalysis()
+        onForegroundChanged: view.requestAnalysis()
+        onBackgroundChanged: view.requestAnalysis()
     }
 
     ShaderEffectSource {
@@ -533,7 +530,7 @@ Item {
         visible: false
         sourceItem: analysis
         hideSource: false
-        textureSize: view.grid
+        textureSize: Qt.size(analysis.width, analysis.height)
         smooth: false
         live: false
     }
@@ -812,13 +809,6 @@ Item {
             property size invGridSize: view.invGridSize
             property real invColumns: 1 / view.columns
             property real tileInset: view.tileInset
-            property real levels: view.levels
-            property var ink: inkTable
-            property real tileFill: view.tileFill
-            property real inverted: view.inverted ? 1 : 0
-            property real colorMode: view.config.ColorMode
-            property color foreground: view.config.Foreground
-            property color background: view.config.Background
             property real scanlines: view.config.Scanlines ? 1 : 0
             property point uMousePos: motion.cursor
             property point uMouseVel: motion.velocity
@@ -873,17 +863,12 @@ Item {
                 property var cells4: steps > 3 ? coarse4 : coarse1
                 property var atlas: glyphs
                 property var atlasLarge: largeGlyphs
-                property color foreground: view.config.Foreground
-                property color background: view.config.Background
                 property size resolution: Qt.size(width, height)
                 property size gridSize: view.grid
                 property real invColumns: 1 / view.columns
                 property real tileInset: view.tileInset
                 property real levels: view.levels
-                property var ink: inkTable
-                property real tileFill: view.tileFill
                 property real inverted: view.inverted ? 1 : 0
-                property real colorMode: view.config.ColorMode
                 property real scanlines: view.config.Scanlines ? 1 : 0
                 property real progress: view.transitionReverse ? (1.0 - view.transitionProgress) : view.transitionProgress
                 property real elapsed: view.transitionElapsed

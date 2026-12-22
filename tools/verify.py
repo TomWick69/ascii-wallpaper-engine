@@ -26,13 +26,6 @@ def check_config():
     assert package["KPlugin"]["Id"] == "com.ritvik.asciiwallpaper"
 
 
-def check_shared_shader_code():
-    """GLSL has no portable include here, so make sure the copies agree."""
-    blocks = [re.search(r"// BEGIN SHARED.*?// END SHARED", (UI / "shaders" / name).read_text(), re.S)[0]
-              for name in ("glyphs.frag", "glyphs_pond.frag", "transition.frag")]
-    assert len(set(blocks)) == 1, "Shared coloring code differs between shaders"
-
-
 def check_atlases():
     """The strips must run from dark to bright and match their ink tables."""
     source = (UI / "AsciiView.qml").read_text()
@@ -47,9 +40,8 @@ def check_atlases():
         with Image.open(ROOT / f"contents/assets/{name}_ink.png") as image:
             table = image.convert("RGB")
         for i, value in enumerate(ink):
-            high, low, peak = table.getpixel((i, 1))
+            high, low, _ = table.getpixel((i, 1))
             assert abs((high * 256 + low) / 65535 - value) < 0.002, f"{name}: stale ink table"
-            assert abs(peak / 255 - ink[max(i, levels - 1)]) < 0.004, f"{name}: stale ink table"
             shape = [c for row in (2, 3, 4) for c in table.getpixel((i, row))][:8]
             assert abs(sum(shape) / 8 / 255 - value) < 0.004, f"{name}: stale glyph shapes"
 
@@ -78,7 +70,6 @@ def render(folder, media="test shape.png", **overrides):
 
 def main():
     check_config()
-    check_shared_shader_code()
     check_atlases()
     subprocess.run([ROOT / "scripts/build.sh"], check=True)
     subprocess.run(["/usr/lib/qt6/bin/qmllint", *sorted(UI.glob("*.qml")),

@@ -8,8 +8,7 @@ NAME.png      One 64x128 tile per brightness level, sorted by how much ink each
 NAME_ink.png  256x5 lookup table.
               Row 0: relative brightness (square root spaced) -> level.
               Row 1: tile index -> ink coverage.
-              Both are 16 bit values split over red and green. Blue of row 1
-              is the ink of the ramp's densest glyph, or of the edge stroke.
+              Both are 16 bit values split over red and green.
               Rows 2-4: tile index -> the shape of its glyph, as the ink in
               each of 2x4 sub-cells, reading order, three per row. The ninth
               value is 1 for glyphs that also suit flat areas.
@@ -128,8 +127,7 @@ def ink_table(covers, levels, shapes):
     for y, row in enumerate(rows):
         for x, value in enumerate(row):
             fixed = round(value * 65535)
-            peak = covers[max(x, levels - 1)] if x < len(covers) else 0.0
-            table.putpixel((x, y), (fixed >> 8, fixed & 255, round(255 * peak) if y else 0))
+            table.putpixel((x, y), (fixed >> 8, fixed & 255, 0))
     for x, cells in enumerate(shapes):
         for row in range(3):
             table.putpixel((x, 2 + row), tuple(round(255 * c) for c in cells[3 * row:3 * row + 3]))

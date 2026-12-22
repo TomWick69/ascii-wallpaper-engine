@@ -7,13 +7,7 @@ layout(std140, binding = 0) uniform buf {
     float qt_Opacity;
     float invColumns;
     float tileInset;
-    float levels;
-    float tileFill;
-    float inverted;
-    float colorMode;
     float scanlines;
-    vec4 foreground;
-    vec4 background;
     vec2 resolution;
     vec2 gridScale;
     vec2 gridSize;
@@ -32,7 +26,6 @@ layout(std140, binding = 0) uniform buf {
 };
 layout(binding = 1) uniform sampler2D cells;
 layout(binding = 2) uniform sampler2D atlas;
-layout(binding = 3) uniform sampler2D ink;
 
 float coverage(vec2 local, float code) {
     if (code <= 0.0)
@@ -41,54 +34,6 @@ float coverage(vec2 local, float code) {
     float lx = clamp(local.x, tileInset, 1.0 - tileInset);
     return texture(atlas, vec2((index + lx) * invColumns, local.y)).r;
 }
-
-// BEGIN SHARED: identical in glyphs, glyphs_pond and transition.frag
-// Tint the background towards a color. On light paper mix display values, where
-// a little light goes a long way. It would otherwise wash out the dark tones.
-vec3 tint(vec3 from, vec3 to, float amount) {
-    if (inverted < 0.5)
-        return mix(from, to, amount);
-    vec3 shade = mix(sqrt(from), sqrt(to), amount);
-    return shade * shade;
-}
-
-// Split a cell's color between its tile and its glyph, so that together they
-// average to the picture. Works on light (gamma 2), not display values.
-void paint(vec4 data, out vec3 paper, out vec3 text) {
-    vec3 empty = background.rgb * background.rgb;
-    vec3 full = foreground.rgb * foreground.rgb;
-    vec3 picture = data.rgb * data.rgb;
-    float light = dot(picture, vec3(0.2126, 0.7152, 0.0722));
-    float tone = sqrt(light);
-    if (inverted > 0.5) {
-        light = 1.0 - light;
-        tone = 1.0 - tone;
-    }
-
-    float fill = tileFill * mix(0.92, 0.42, smoothstep(0.05, 0.8, tone));
-    if (colorMode > 1.5) {
-        paper = tint(empty, picture, 0.55 * fill);
-        text = full;
-        return;
-    }
-
-    // The table holds the ink of the ramp's densest glyph, or of this stroke.
-    float index = floor(data.a * 255.0 + 0.5);
-    float cover = texture(ink, vec2((index + 0.5) / 256.0, 1.5 / 5.0)).b;
-    cover = clamp(index < levels ? cover * tone : cover, 0.02, 0.98);
-
-    bool truecolor = colorMode < 0.5;
-    vec3 target = truecolor ? picture : mix(empty, full, light);
-    vec3 darkest = truecolor ? vec3(0.0) : min(empty, full);
-    vec3 brightest = truecolor ? vec3(1.0) : max(empty, full);
-    paper = tint(empty, target, fill);
-    // Thin glyphs cannot carry all of a strong color. Leave more to the tile.
-    vec3 limit = tint(empty, target, 0.85 * tileFill);
-    paper = max(paper, min((target - cover * brightest) / (1.0 - cover), limit));
-    paper = min(paper, max((target - cover * darkest) / (1.0 - cover), limit));
-    text = clamp((target - (1.0 - cover) * paper) / cover, darkest, brightest);
-}
-// END SHARED
 
 void main() {
     vec2 grid;
@@ -135,12 +80,15 @@ void main() {
 
     vec2 tile = floor(grid);
     vec2 frac = grid - tile;
-    vec4 data = texture(cells, (tile + 0.5) * invGridSize);
+    // Two rows per cell: glyph color and index, then tile color.
+    vec4 data = texture(cells, (tile + vec2(0.5, 0.25)) * invGridSize);
+    vec3 paper = texture(cells, (tile + vec2(0.5, 0.75)) * invGridSize).rgb;
     float strokes = coverage(frac, data.a);
 
-    vec3 paper;
-    vec3 text;
-    paint(data, paper, text);
+    // Blend light instead of display values (gamma 2 is close enough). Thin
+    // antialiased strokes would otherwise lose most of their energy.
+    vec3 text = data.rgb * data.rgb;
+    paper *= paper;
     if (glow > 0.0) {
         paper += glow * (vec3(0.002, 0.008, 0.015) + 0.25 * paper);
         text += glow * (vec3(0.08, 0.2, 0.3) + 0.5 * text);
