@@ -6,12 +6,14 @@ A native KDE Plasma 6 wallpaper plugin that turns local images and looping video
 
 ## Features
 
-- **Images and looping video** — Works with PNG, JPEG, WebP, MP4, MKV, WebM, and MOV using centered aspect-fill cropping. Video is muted by default and uses Qt Multimedia's FFmpeg backend (with hardware decoding when available).
-- **Four character ramps** — Classic ASCII, Dense ASCII (an 80-character bold monospace ramp sorted strictly by pixel coverage), Unicode blocks, and Directional strokes.
+- **Images and looping video** — Works with PNG, JPEG, WebP, MP4, MKV, WebM, and MOV using centered aspect-fill cropping. Photos follow their EXIF rotation. Video is muted by default and uses Qt Multimedia's FFmpeg backend (with hardware decoding when available).
+- **Four character ramps** — Classic ASCII, Dense ASCII (all 95 printable characters in a heavy monospace font), Unicode blocks, and Directional strokes. Characters are ordered by the ink they actually put on screen.
+- **Close to the picture** — Each cell picks the character whose shape best matches the detail underneath, and sits it on a tile tinted with the picture's own color. Together they give off the same light as the picture. *Picture behind text* sets how strong the tint is; at zero only the characters remain.
+- **Animated transitions** — Ten [transition styles](#transitions) for switching wallpapers, each of which also works when switching to or from a normal wallpaper. Switching again half way carries on from what is on screen.
 - **Dithering and edge tracing** — Optional Bayer 4×4 or 8×8 ordered dithering (anchored to cell coordinates so it doesn't shimmer across video frames) plus within-cell 2×2 edge tracing that follows sharp boundaries without painting halos around silhouettes.
 - **Color modes and palettes** — Truecolor, monochrome/custom tint, and dual-tone, with presets for Terminal Green, Amber CRT, Gruvbox, and Catppuccin Mocha, plus contrast, brightness, gamma, and scanline toggles.
-- **Pointer effects** — Optional **Pond wake** simulation where moving the cursor parts whole characters aside and springs them back along propagating ripples, plus cursor repulsion, spotlight glow, and left-click ripples. Hover and click events pass straight through to Folder View desktop icons.
-- **Power aware** — Configurable FPS limit (or uncapped), automatic pause whenever a maximized or fullscreen window covers the screen, and zero background timers when showing a still image at rest.
+- **Pointer effects** — Optional **Pond wake** simulation: the cursor gently parts the characters and trails a V-shaped wake, left clicks drop round ripples, and every wave catches the light before it fades out. It runs at the same speed at any FPS limit. Cursor repulsion, spotlight glow, and left-click ripples are separate options. Hover and click events pass straight through to Folder View desktop icons.
+- **Power aware** — Configurable FPS limit (or uncapped), automatic pause whenever a maximized or fullscreen window covers the screen, and zero background timers when showing a still image at rest. Images are decoded at the size the character grid needs instead of full resolution.
 
 ## Requirements (Arch Linux / Plasma 6)
 
@@ -57,12 +59,12 @@ gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell \
 .
 ├── metadata.json                # Plasma 6 KPackage manifest
 ├── contents/
-│   ├── assets/                  # Baked 16×32 glyph atlas strips + procedural fallback
+│   ├── assets/                  # Baked 64×128 glyph atlases, ink tables, procedural fallback
 │   ├── config/main.xml          # KConfig settings schema and defaults
 │   └── ui/
 │       ├── main.qml             # WallpaperItem entry point
 │       ├── AsciiView.qml        # Media capture, shader pipeline, pointer input
-│       ├── PondWake.qml         # Two-buffer wave + damped spring simulation
+│       ├── PondWake.qml         # Water waves + damped spring simulation
 │       ├── WindowCoverage.qml   # Auto-pause via Plasma's task manager model
 │       ├── config.qml           # Desktop and Wallpaper settings UI
 │       └── shaders/             # GLSL 440 sources and compiled .qsb binaries
@@ -71,13 +73,33 @@ gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell \
 │   ├── install.sh               # Install/upgrade user Plasma wallpaper package
 │   └── preview.sh               # Launch standalone preview window
 └── tools/
-    ├── generate_atlas.py        # Bake glyph strips from a monospace font
+    ├── generate_atlas.py        # Bake glyph strips and measure their ink
     ├── generate_landscape.py    # Generate the procedural dusk fallback
     ├── preview.py               # Standalone Qt Quick runner
     ├── Preview.qml              # Preview window host
     ├── verify.py                # End-to-end schema, lint, and render checks
-    └── tests/tst_pond.qml       # Qt Quick tests for Pond Wake and Folder View input
+    └── tests/
+        ├── tst_media.qml        # Image loading, decode size, video pacing
+        ├── tst_pond.qml         # Pond Wake and Folder View input
+        └── tst_transition.qml   # Wallpaper transitions
 ```
+
+## Transitions
+
+Pick one under *Transition style* in the wallpaper settings (`TransitionStyle`).
+
+| | Style | What happens |
+|---|---|---|
+| 0 | Resolution build-up | Huge scrambling characters sweep in, then halve in size step by step until the full picture is there |
+| 1 | Quadtree shatter | Large characters break into quarters at random |
+| 2 | Digital rain | Glowing characters fall down every column and leave the new wallpaper behind |
+| 3 | Burn | Flames made of characters eat the old wallpaper from the bottom up |
+| 4 | Black hole | The old wallpaper is dragged into a black hole, which then throws out the new one |
+| 5 | Shockwave | A ring spreads from the center, bending the picture and scattering characters ahead of it |
+| 6 | Departure board | Split flaps rattle through characters and settle on the new wallpaper |
+| 7 | VHS glitch | Torn bands, color fringes and blocks of static |
+| 8 | Hexagons | Glowing hexagons close over the old wallpaper and open on the new one |
+| 9 | Old TV | The picture collapses to a line and a dot, then switches back on with the new wallpaper |
 
 ## Standalone Preview & Testing
 
@@ -96,12 +118,14 @@ To run the test suite (requires a graphical session with an OpenGL or Vulkan Qt 
 
 ```sh
 python3 tools/verify.py
-/usr/lib/qt6/bin/qmltestrunner -input tools/tests/tst_pond.qml
+for test in tools/tests/tst_*.qml; do
+  /usr/lib/qt6/bin/qmltestrunner -input "$test"
+done
 ```
 
 ## Custom Monospace Fonts
 
-The bundled atlases are baked from `Noto Sans Mono` (`Medium` for Classic/Directional, `Black` for Dense). Unicode block shades are generated procedurally so they don't depend on font coverage. You can rebake the atlases with any monospace font:
+The bundled atlases are baked from `Noto Sans Mono` (`Bold` for Classic, `Black` for Dense/Directional). Unicode block shades are generated procedurally so they don't depend on font coverage. Every atlas comes with a small `*_ink.png` table holding the measured ink and shape of each character, which the shaders use to match the picture, so keep the pair together. You can rebake the atlases with any monospace font:
 
 ```sh
 python3 tools/generate_atlas.py --font "$(fc-match -f '%{file}' monospace)"
@@ -112,10 +136,13 @@ Run `python3 tools/generate_atlas.py` with no arguments to restore the defaults.
 
 ## How It Renders
 
-1. `ShaderEffectSource` captures the cropped image or `VideoOutput` at `2×` the character grid resolution on each axis.
-2. `ascii.frag` runs at grid resolution: it averages each cell's 2×2 sub-texels, applies contrast/brightness/gamma and ordered dithering, and optionally inspects the cell's 2×2 internal gradient for sharp edges. It packs RGB + glyph index into an unblended RGBA8 texture.
-3. When Pond Wake is active, `pond.frag` steps a damped 2D wave equation in an RGBA16F feedback texture, and `drift.frag` updates per-glyph displacement and velocity with an exact damped spring step. Both buffers detach once the wake settles.
-4. `glyphs.frag` is the only pass that runs at full screen resolution. It looks up the glyph from the baked atlas, applies color mode, pointer effects, and optional scanlines, and gathers immediate neighbors only inside the active pond bounding box.
+1. Images are decoded at just the size the character grid needs. `ShaderEffectSource` captures the cropped image at 2×4 samples per character (3×6 for video, which is then averaged down).
+2. `ascii.frag` runs at grid resolution: it averages each cell in linear light, applies contrast/brightness/gamma, then uses the ink table to find the characters with about the right amount of ink and picks the one whose strokes sit where the cell is bright. Ordered dithering and edge tracing are optional. It splits the cell's color between the glyph and the tile behind it, and packs both plus the glyph index into two rows of an unblended RGBA8 texture.
+3. When Pond Wake is active, `pond.frag` steps a damped 2D wave equation by the time that really passed, `drift.frag` moves the characters parted by the pointer with an exact damped spring step, and `reach.frag` combines both into one displacement per character. All buffers detach once the wake settles.
+4. `glyphs.frag` is the only pass that runs at full screen resolution. It looks up the glyph from the baked atlas, blends it with its tile in linear light, and applies pointer effects and optional scanlines. `glyphs_pond.frag` replaces it while a wake is moving, shades the waves, and looks at neighboring characters only where one can reach the pixel.
+5. A transition runs one small shader, `transition_<style>.frag`, in a single pass. The code they share is in `transition.glsl`, and only the chosen style is loaded. Styles with oversized characters also analyze the picture on grids 2, 4, 8, and 16 times as coarse and load the atlas at full size, so those characters stay sharp. All of that, the picture of the previous wallpaper, and the full-resolution picture for the normal wallpaper are released when the transition ends.
+
+To add a style, write `transition_<name>.frag` with a `vec3 transition(vec2 grid, float t)` function, list it in `transitionStyles` in `AsciiView.qml` and in `config.qml`, and run `./scripts/build.sh`.
 
 ## Troubleshooting
 

@@ -5,16 +5,24 @@ layout(location = 0) out vec4 fragColor;
 layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
-    float damping;
     float restart;
+    float brushRadius;
     vec2 resolution;
     vec2 texel;
-    vec2 brushData;   // x: r^2, y: 1 / r^2
-    vec4 stroke;      // xy: start, zw: end
-    vec4 strokeData;  // xy: delta, z: 1 / travel^2 (0 if stationary), w: amp
+    vec4 wave;        // x: (speed / pitch)^2 * dt, y: dt, z: damping, w: smoothing
+    vec4 stroke;      // xy: start, zw: delta
+    vec4 strokeData;  // x: 1 / travel^2 (0 if stationary), y: depth, z: grip
+    vec4 drop;        // xy: center, z: radius, w: depth (0 if none)
     vec4 pondBounds;
 };
 layout(binding = 1) uniform sampler2D history;
+
+// A dent with a raised rim. The two volumes cancel, so the water level never
+// drifts and only a clean ring travels outward.
+float dent(float d2, float radius) {
+    float q = min(1.0, d2 / (radius * radius));
+    return (4.0 * q - 1.0) * (1.0 - q) * (1.0 - q);
+}
 
 void main() {
     vec2 uv = qt_TexCoord0;
@@ -25,37 +33,43 @@ void main() {
         return;
     }
 
-    vec2 heights = vec2(0.0);
+    // R: height, G: vertical speed per second, BA: slope for the later passes.
+    float height = 0.0;
+    float speed = 0.0;
     vec2 slope = vec2(0.0);
     if (restart < 0.5) {
         vec2 center = texture(history, uv).rg;
-        float l = texture(history, uv - vec2(texel.x, 0.0)).r;
-        float r = texture(history, uv + vec2(texel.x, 0.0)).r;
-        float t = texture(history, uv - vec2(0.0, texel.y)).r;
-        float b = texture(history, uv + vec2(0.0, texel.y)).r;
+        vec2 h = 0.5 * texel;
+        // Four bilinear taps read all nine texels. Including the diagonals
+        // keeps rings round, where a 5-point stencil turns them into diamonds.
+        vec2 tl = texture(history, uv - h).rg;
+        vec2 tr = texture(history, uv + vec2(h.x, -h.y)).rg;
+        vec2 bl = texture(history, uv + vec2(-h.x, h.y)).rg;
+        vec2 br = texture(history, uv + h).rg;
+        vec2 sum = tl + tr + bl + br;
 
-        // Damped 2D wave equation. RG stores two successive heights.
-        // The squared Courant number stays below the 0.5 stability limit.
-        float laplacian = l + r + t + b - 4.0 * center.x;
-        heights = damping * vec2(2.0 * center.x - center.y + 0.41 * laplacian, center.x);
-        slope = vec2(r - l, b - t);
+        speed = mix(center.g, 0.25 * sum.g, wave.w);
+        speed = (speed + wave.x * (sum.r - 4.0 * center.r)) * wave.z;
+        height = center.r + speed * wave.y;
+        slope = vec2(tr.r + br.r - tl.r - bl.r, bl.r + br.r - tl.r - tr.r);
     }
 
-    // Sweep the entire segment between samples, even when frames are skipped.
-    // The outer ridge balances the depression under the pointer.
-    if (strokeData.z > 0.0) {
+    // The pointer is a hull: it holds the water down along the entire segment
+    // it swept, however few frames that took. Moving faster than the waves
+    // piles them up into a V behind it.
+    if (strokeData.x > 0.0) {
         vec2 offset = pos - stroke.xy;
-        offset -= strokeData.xy * clamp(dot(offset, strokeData.xy) * strokeData.z, 0.0, 1.0);
+        offset -= stroke.zw * clamp(dot(offset, stroke.zw) * strokeData.x, 0.0, 1.0);
         float d2 = dot(offset, offset);
-        if (d2 < brushData.x) {
-            float q = d2 * brushData.y;
-            float invQ = 1.0 - q;
-            heights.x -= (1.0 - 4.0 * q) * invQ * invQ * strokeData.w;
+        if (d2 < brushRadius * brushRadius) {
+            float grip = strokeData.z * smoothstep(1.0, 0.7, sqrt(d2) / brushRadius);
+            height = mix(height, dent(d2, brushRadius) * strokeData.y, grip);
+            speed *= 1.0 - grip;
         }
     }
-
-    // Store a bounded normal in BA so the downstream pass needs only one read.
-    float s2 = dot(slope, slope);
-    vec2 normal = s2 > 0.0 ? slope * inversesqrt(1.0 + s2) : vec2(0.0);
-    fragColor = vec4(heights, normal);
+    if (drop.w > 0.0) {
+        vec2 offset = pos - drop.xy;
+        height += dent(dot(offset, offset), drop.z) * drop.w;
+    }
+    fragColor = vec4(height, speed, slope);
 }

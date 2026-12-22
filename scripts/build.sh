@@ -26,7 +26,9 @@ done
 [[ -s contents/assets/dusk.png ]] || python3 tools/generate_landscape.py
 for shader in contents/ui/shaders/*.frag; do
     out="$shader.qsb"
-    if [[ $force == false && -s "$out" && "$out" -nt "$shader" ]]; then
+    # transition_*.frag share transition.glsl
+    common="${shader%%_*}.glsl"
+    if [[ $force == false && -s "$out" && "$out" -nt "$shader" && ! "$common" -nt "$out" ]]; then
         continue
     fi
     "$qsb" "${qsb_flags[@]}" -o "$out" "$shader"

@@ -6,10 +6,8 @@ layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
     float invColumns;
-    float colorMode;
+    float tileInset;
     float scanlines;
-    vec4 foreground;
-    vec4 background;
     vec2 resolution;
     vec2 gridScale;
     vec2 gridSize;
@@ -33,7 +31,7 @@ float coverage(vec2 local, float code) {
     if (code <= 0.0)
         return 0.0;
     float index = floor(code * 255.0 + 0.5);
-    float lx = clamp(local.x, 0.5 / 16.0, 1.0 - 0.5 / 16.0);
+    float lx = clamp(local.x, tileInset, 1.0 - tileInset);
     return texture(atlas, vec2((index + lx) * invColumns, local.y)).r;
 }
 
@@ -82,20 +80,20 @@ void main() {
 
     vec2 tile = floor(grid);
     vec2 frac = grid - tile;
-    vec4 data = texture(cells, (tile + 0.5) * invGridSize);
-    float ink = coverage(frac, data.a);
+    // Two rows per cell: glyph color and index, then tile color.
+    vec4 data = texture(cells, (tile + vec2(0.5, 0.25)) * invGridSize);
+    vec3 paper = texture(cells, (tile + vec2(0.5, 0.75)) * invGridSize).rgb;
+    float strokes = coverage(frac, data.a);
 
-    vec3 bg = colorMode > 1.5 ? mix(background.rgb, data.rgb, 0.24) : background.rgb;
-    if (glow > 0.0)
-        bg += glow * vec3(0.02, 0.055, 0.08);
-
-    vec3 color = bg;
-    if (ink > 0.0) {
-        vec3 fg = colorMode < 0.5 ? data.rgb : foreground.rgb;
-        if (glow > 0.0)
-            fg += glow * (vec3(0.28, 0.48, 0.6) + 0.3 * fg);
-        color = mix(bg, fg, ink);
+    // Blend light instead of display values (gamma 2 is close enough). Thin
+    // antialiased strokes would otherwise lose most of their energy.
+    vec3 text = data.rgb * data.rgb;
+    paper *= paper;
+    if (glow > 0.0) {
+        paper += glow * (vec3(0.002, 0.008, 0.015) + 0.25 * paper);
+        text += glow * (vec3(0.08, 0.2, 0.3) + 0.5 * text);
     }
+    vec3 color = sqrt(min(mix(paper, text, strokes), 1.0));
 
     if (scanlines > 0.5)
         color *= 0.95 + 0.05 * cos(pixelY * 1.5707963);
