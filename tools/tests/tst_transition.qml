@@ -120,6 +120,36 @@ Item {
             verify(!mid.equals(after))
         }
 
+        // The last animated frame must equal the resting picture, or every
+        // transition ends with a visible jump.
+        function test_lastFrameMatchesRest_data() {
+            return [
+                { tag: "focus-zoom", style: 0, mode: 0 },
+                { tag: "quadtree-shatter", style: 1, mode: 0 },
+                { tag: "monochrome", style: 0, mode: 1 }
+            ]
+        }
+
+        function test_lastFrameMatchesRest(data) {
+            const view = mountView({ TransitionStyle: data.style, ColorMode: data.mode, DitherMode: 1, DitherStrength: 0.8 })
+            tryVerify(() => view.hasRenderedMedia, 1500)
+            wait(80)
+            const rest = grabImage(view)
+            view.transitionProgress = 1
+            view.transitionActive = true
+            wait(80)
+            const last = grabImage(view)
+            view.transitionActive = false
+            let worst = 0
+            for (let y = 1; y < scene.height; y += 7) {
+                for (let x = 1; x < scene.width; x += 5) {
+                    worst = Math.max(worst, Math.abs(rest.red(x, y) - last.red(x, y)),
+                                     Math.abs(rest.blue(x, y) - last.blue(x, y)))
+                }
+            }
+            verify(worst <= 3, "difference " + worst)
+        }
+
         function test_disabledTransition() {
             const view = mountView({ Transition: false })
             tryVerify(() => view.hasRenderedMedia, 800)

@@ -6,12 +6,13 @@ A native KDE Plasma 6 wallpaper plugin that turns local images and looping video
 
 ## Features
 
-- **Images and looping video** — Works with PNG, JPEG, WebP, MP4, MKV, WebM, and MOV using centered aspect-fill cropping. Video is muted by default and uses Qt Multimedia's FFmpeg backend (with hardware decoding when available).
-- **Four character ramps** — Classic ASCII, Dense ASCII (an 80-character bold monospace ramp sorted strictly by pixel coverage), Unicode blocks, and Directional strokes.
+- **Images and looping video** — Works with PNG, JPEG, WebP, MP4, MKV, WebM, and MOV using centered aspect-fill cropping. Photos follow their EXIF rotation. Video is muted by default and uses Qt Multimedia's FFmpeg backend (with hardware decoding when available).
+- **Four character ramps** — Classic ASCII, Dense ASCII (an 80-character heavy monospace ramp), Unicode blocks, and Directional strokes. Characters are ordered by the ink they actually put on screen.
+- **Faithful brightness and color** — Each cell picks the character and color that together give off the same light as the picture underneath, as far as the character's ink allows.
 - **Dithering and edge tracing** — Optional Bayer 4×4 or 8×8 ordered dithering (anchored to cell coordinates so it doesn't shimmer across video frames) plus within-cell 2×2 edge tracing that follows sharp boundaries without painting halos around silhouettes.
 - **Color modes and palettes** — Truecolor, monochrome/custom tint, and dual-tone, with presets for Terminal Green, Amber CRT, Gruvbox, and Catppuccin Mocha, plus contrast, brightness, gamma, and scanline toggles.
-- **Pointer effects** — Optional **Pond wake** simulation where moving the cursor parts whole characters aside and springs them back along propagating ripples, plus cursor repulsion, spotlight glow, and left-click ripples. Hover and click events pass straight through to Folder View desktop icons.
-- **Power aware** — Configurable FPS limit (or uncapped), automatic pause whenever a maximized or fullscreen window covers the screen, and zero background timers when showing a still image at rest.
+- **Pointer effects** — Optional **Pond wake** simulation: the cursor gently parts the characters and trails a V-shaped wake, left clicks drop round ripples, and every wave catches the light before it fades out. It runs at the same speed at any FPS limit. Cursor repulsion, spotlight glow, and left-click ripples are separate options. Hover and click events pass straight through to Folder View desktop icons.
+- **Power aware** — Configurable FPS limit (or uncapped), automatic pause whenever a maximized or fullscreen window covers the screen, and zero background timers when showing a still image at rest. Images are decoded at the size the character grid needs instead of full resolution.
 
 ## Requirements (Arch Linux / Plasma 6)
 
@@ -57,12 +58,12 @@ gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell \
 .
 ├── metadata.json                # Plasma 6 KPackage manifest
 ├── contents/
-│   ├── assets/                  # Baked 16×32 glyph atlas strips + procedural fallback
+│   ├── assets/                  # Baked 32×64 glyph atlases, ink tables, procedural fallback
 │   ├── config/main.xml          # KConfig settings schema and defaults
 │   └── ui/
 │       ├── main.qml             # WallpaperItem entry point
 │       ├── AsciiView.qml        # Media capture, shader pipeline, pointer input
-│       ├── PondWake.qml         # Two-buffer wave + damped spring simulation
+│       ├── PondWake.qml         # Water waves + damped spring simulation
 │       ├── WindowCoverage.qml   # Auto-pause via Plasma's task manager model
 │       ├── config.qml           # Desktop and Wallpaper settings UI
 │       └── shaders/             # GLSL 440 sources and compiled .qsb binaries
@@ -71,12 +72,15 @@ gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell \
 │   ├── install.sh               # Install/upgrade user Plasma wallpaper package
 │   └── preview.sh               # Launch standalone preview window
 └── tools/
-    ├── generate_atlas.py        # Bake glyph strips from a monospace font
+    ├── generate_atlas.py        # Bake glyph strips and measure their ink
     ├── generate_landscape.py    # Generate the procedural dusk fallback
     ├── preview.py               # Standalone Qt Quick runner
     ├── Preview.qml              # Preview window host
     ├── verify.py                # End-to-end schema, lint, and render checks
-    └── tests/tst_pond.qml       # Qt Quick tests for Pond Wake and Folder View input
+    └── tests/
+        ├── tst_media.qml        # Image loading, decode size, video pacing
+        ├── tst_pond.qml         # Pond Wake and Folder View input
+        └── tst_transition.qml   # Wallpaper transitions
 ```
 
 ## Standalone Preview & Testing
@@ -96,12 +100,14 @@ To run the test suite (requires a graphical session with an OpenGL or Vulkan Qt 
 
 ```sh
 python3 tools/verify.py
-/usr/lib/qt6/bin/qmltestrunner -input tools/tests/tst_pond.qml
+for test in tools/tests/tst_*.qml; do
+  /usr/lib/qt6/bin/qmltestrunner -input "$test"
+done
 ```
 
 ## Custom Monospace Fonts
 
-The bundled atlases are baked from `Noto Sans Mono` (`Medium` for Classic/Directional, `Black` for Dense). Unicode block shades are generated procedurally so they don't depend on font coverage. You can rebake the atlases with any monospace font:
+The bundled atlases are baked from `Noto Sans Mono` (`Bold` for Classic, `Black` for Dense/Directional). Unicode block shades are generated procedurally so they don't depend on font coverage. Every atlas comes with a small `*_ink.png` table holding the measured ink of each character, which the shaders use to match brightness, so keep the pair together. You can rebake the atlases with any monospace font:
 
 ```sh
 python3 tools/generate_atlas.py --font "$(fc-match -f '%{file}' monospace)"
@@ -112,10 +118,11 @@ Run `python3 tools/generate_atlas.py` with no arguments to restore the defaults.
 
 ## How It Renders
 
-1. `ShaderEffectSource` captures the cropped image or `VideoOutput` at `2×` the character grid resolution on each axis.
-2. `ascii.frag` runs at grid resolution: it averages each cell's 2×2 sub-texels, applies contrast/brightness/gamma and ordered dithering, and optionally inspects the cell's 2×2 internal gradient for sharp edges. It packs RGB + glyph index into an unblended RGBA8 texture.
-3. When Pond Wake is active, `pond.frag` steps a damped 2D wave equation in an RGBA16F feedback texture, and `drift.frag` updates per-glyph displacement and velocity with an exact damped spring step. Both buffers detach once the wake settles.
-4. `glyphs.frag` is the only pass that runs at full screen resolution. It looks up the glyph from the baked atlas, applies color mode, pointer effects, and optional scanlines, and gathers immediate neighbors only inside the active pond bounding box.
+1. Images are decoded at just the size the character grid needs. `ShaderEffectSource` captures the cropped image at 2×4 samples per character (3×6 for video, which is then averaged down).
+2. `ascii.frag` runs at grid resolution: it averages each cell in linear light, applies contrast/brightness/gamma, then uses the ink table to choose a character and a color that together match the cell's brightness. Ordered dithering and edge tracing are optional. It packs RGB + glyph index into an unblended RGBA8 texture.
+3. When Pond Wake is active, `pond.frag` steps a damped 2D wave equation by the time that really passed, `drift.frag` moves the characters parted by the pointer with an exact damped spring step, and `reach.frag` combines both into one displacement per character. All buffers detach once the wake settles.
+4. `glyphs.frag` is the only pass that runs at full screen resolution. It looks up the glyph from the baked atlas, blends it in linear light, and applies color mode, pointer effects, and optional scanlines. `glyphs_pond.frag` replaces it while a wake is moving, shades the waves, and looks at neighboring characters only where one can reach the pixel.
+5. `transition.frag` blends between two wallpapers. The full-resolution picture is only loaded while a transition from or to the normal wallpaper needs it.
 
 ## Troubleshooting
 

@@ -6,6 +6,7 @@ layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
     float invColumns;
+    float tileInset;
     float colorMode;
     float scanlines;
     vec4 foreground;
@@ -33,7 +34,7 @@ float coverage(vec2 local, float code) {
     if (code <= 0.0)
         return 0.0;
     float index = floor(code * 255.0 + 0.5);
-    float lx = clamp(local.x, 0.5 / 16.0, 1.0 - 0.5 / 16.0);
+    float lx = clamp(local.x, tileInset, 1.0 - tileInset);
     return texture(atlas, vec2((index + lx) * invColumns, local.y)).r;
 }
 
@@ -94,7 +95,9 @@ void main() {
         vec3 fg = colorMode < 0.5 ? data.rgb : foreground.rgb;
         if (glow > 0.0)
             fg += glow * (vec3(0.28, 0.48, 0.6) + 0.3 * fg);
-        color = mix(bg, fg, ink);
+        // Blend light instead of display values (gamma 2 is close enough).
+        // Thin antialiased strokes would otherwise lose most of their energy.
+        color = sqrt(mix(bg * bg, fg * fg, ink));
     }
 
     if (scanlines > 0.5)

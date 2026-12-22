@@ -6,6 +6,7 @@ layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
     float invColumns;
+    float tileInset;
     float colorMode;
     float scanlines;
     vec4 foreground;
@@ -26,18 +27,44 @@ layout(std140, binding = 0) uniform buf {
     float rippleScale;
     vec2 rippleBounds2;
     float pondAmount;
+    float pondLight;
     vec4 pondBounds;
 };
 layout(binding = 1) uniform sampler2D cells;
 layout(binding = 2) uniform sampler2D atlas;
 layout(binding = 3) uniform sampler2D offsets;
+layout(binding = 4) uniform sampler2D water;
 
 float coverage(vec2 local, float code) {
     if (code <= 0.0)
         return 0.0;
     float index = floor(code * 255.0 + 0.5);
-    float lx = clamp(local.x, 0.5 / 16.0, 1.0 - 0.5 / 16.0);
+    float lx = clamp(local.x, tileInset, 1.0 - tileInset);
     return texture(atlas, vec2((index + lx) * invColumns, local.y)).r;
+}
+
+// Glyphs drifting apart by less than a pixel would leave hairline cracks.
+// Extending each one by half a device pixel closes them.
+bool covers(vec2 local) {
+    vec2 rim = vec2(tileInset, 0.5 * tileInset);
+    return all(greaterThanEqual(local, -rim)) && all(lessThan(local, 1.0 + rim));
+}
+
+// Draw the glyph living in a neighboring cell if it drifted over this pixel.
+void visit(vec2 neighbor, vec2 tile, vec2 frac, inout float ink, inout vec4 data) {
+    vec2 home = tile + neighbor;
+    if (ink >= 1.0 || any(lessThan(home, vec2(0.0))) || any(greaterThanEqual(home, gridSize)))
+        return;
+    vec2 center = (home + 0.5) * invGridSize;
+    vec2 local = frac - neighbor - texture(offsets, center).xy * pondAmount;
+    if (!covers(local))
+        return;
+    vec4 glyph = texture(cells, center);
+    float alpha = coverage(local, glyph.a);
+    if (alpha > ink) {
+        ink = alpha;
+        data = glyph;
+    }
 }
 
 void main() {
@@ -77,94 +104,82 @@ void main() {
     vec2 uv = (tile + 0.5) * invGridSize;
     vec4 homeData = texture(cells, uv);
     vec4 data = homeData;
-    float glint = 0.0;
+    float lit = 0.0;
     float ink = 0.0;
 
-    if (pondAmount > 0.0 && all(greaterThanEqual(p, pondBounds.xy))
-            && all(lessThan(p, pondBounds.zw))) {
-        // Each glyph keeps its original shape, index and color. offInfo.zw holds
-        // the exact maximum |displacement| in the 3x3 neighborhood so pixels that
-        // cannot be reached by any neighbor skip the gather loop entirely.
-        vec4 offInfo = texture(offsets, uv);
-        vec2 maxShift = offInfo.zw * pondAmount;
-        if (offInfo.z + offInfo.w <= 0.0) {
-            ink = coverage(frac, homeData.a);
-        } else if (frac.x >= maxShift.x && (1.0 - frac.x) > maxShift.x
-                && frac.y >= maxShift.y && (1.0 - frac.y) > maxShift.y) {
-            vec2 shift = offInfo.xy * pondAmount;
-            vec2 local = frac - shift;
-            if (all(greaterThanEqual(local, vec2(0.0))) && all(lessThan(local, vec2(1.0)))
-                    && all(greaterThanEqual(tile, vec2(0.0))) && all(lessThan(tile, gridSize))) {
-                ink = coverage(local, homeData.a);
-                if (ink > 0.0)
-                    glint = dot(shift, vec2(-0.45, -0.65));
-            }
-        } else {
-            // Check the home cell first using already-fetched homeData & offInfo.xy
-            // to skip 2 redundant texture reads and early-out immediately on opaque ink.
-            vec2 homeShift = offInfo.xy * pondAmount;
-            vec2 homeLocal = frac - homeShift;
-            if (all(greaterThanEqual(homeLocal, vec2(0.0))) && all(lessThan(homeLocal, vec2(1.0)))
-                    && all(greaterThanEqual(tile, vec2(0.0))) && all(lessThan(tile, gridSize))) {
-                float alpha = coverage(homeLocal, homeData.a);
-                if (alpha > 0.0) {
-                    ink = alpha;
-                    glint = dot(homeShift, vec2(-0.45, -0.65));
-                }
-            }
-            if (ink < 1.0) {
-                for (int y = -1; y <= 1; ++y) {
-                    if ((y < 0 && frac.y >= maxShift.y) || (y > 0 && (1.0 - frac.y) > maxShift.y))
-                        continue;
-                    float homeY = tile.y + float(y);
-                    if (homeY < 0.0 || homeY >= gridSize.y)
-                        continue;
-                    float centerY = (homeY + 0.5) * invGridSize.y;
-                    for (int x = -1; x <= 1; ++x) {
-                        if (x == 0 && y == 0)
-                            continue;
-                        if ((x < 0 && frac.x >= maxShift.x) || (x > 0 && (1.0 - frac.x) > maxShift.x))
-                            continue;
-                        float homeX = tile.x + float(x);
-                        if (homeX < 0.0 || homeX >= gridSize.x)
-                            continue;
-                        vec2 center = vec2((homeX + 0.5) * invGridSize.x, centerY);
-                        vec2 shift = texture(offsets, center).xy * pondAmount;
-                        vec2 local = frac - vec2(float(x), float(y)) - shift;
-                        if (all(greaterThanEqual(local, vec2(0.0))) && all(lessThan(local, vec2(1.0)))) {
-                            vec4 glyph = texture(cells, center);
-                            float alpha = coverage(local, glyph.a);
-                            if (alpha > ink) {
-                                ink = alpha;
-                                data = glyph;
-                                glint = dot(shift, vec2(-0.45, -0.65));
-                                if (ink >= 1.0)
-                                    break;
-                            }
-                        }
-                    }
-                    if (ink >= 1.0)
-                        break;
-                }
-            }
-        }
-    } else {
+    // Each glyph keeps its original shape, index and color. offInfo.xy is this
+    // cell's displacement, zw the largest one in its 3x3 neighborhood. Where
+    // that is zero the water is still and the plain path below is exact.
+    vec4 offInfo = vec4(0.0);
+    if (pondAmount > 0.0 && all(greaterThanEqual(p, pondBounds.xy)) && all(lessThan(p, pondBounds.zw)))
+        offInfo = texture(offsets, uv);
+
+    if (offInfo.z + offInfo.w <= 0.0) {
         ink = coverage(frac, homeData.a);
+    } else {
+        // Light falls from the upper left: slopes facing it brighten, the far
+        // side of every ripple darkens. The slope is trimmed as in reach.frag,
+        // so the light eases out exactly where the water counts as calm.
+        vec2 slope = texture(water, p / resolution).ba;
+        float steep = length(slope);
+        lit = dot(slope, vec2(0.6, 0.8)) * pondLight
+              * max(0.0, steep - 0.06) / (max(steep, 0.06) * sqrt(1.0 + steep * steep));
+
+        vec2 local = frac - offInfo.xy * pondAmount;
+        if (covers(local) && all(greaterThanEqual(tile, vec2(0.0))) && all(lessThan(tile, gridSize)))
+            ink = coverage(local, homeData.a);
+
+        // Only glyphs across a border within reach can cover this pixel.
+        // Usually that is at most the nearest border on each axis.
+        vec2 reach = offInfo.zw * pondAmount + vec2(tileInset, 0.5 * tileInset);
+        vec2 side = vec2(frac.x < 0.5 ? -1.0 : 1.0, frac.y < 0.5 ? -1.0 : 1.0);
+        vec2 border = min(frac, 1.0 - frac);
+        bool nearX = border.x <= reach.x;
+        bool nearY = border.y <= reach.y;
+        if (nearX)
+            visit(vec2(side.x, 0.0), tile, frac, ink, data);
+        if (nearY)
+            visit(vec2(0.0, side.y), tile, frac, ink, data);
+        if (nearX && nearY)
+            visit(side, tile, frac, ink, data);
+
+        // Right behind the pointer glyphs can travel in from the far side too.
+        bool farX = 1.0 - border.x <= reach.x;
+        bool farY = 1.0 - border.y <= reach.y;
+        if (farX) {
+            visit(vec2(-side.x, 0.0), tile, frac, ink, data);
+            if (nearY)
+                visit(vec2(-side.x, side.y), tile, frac, ink, data);
+        }
+        if (farY) {
+            visit(vec2(0.0, -side.y), tile, frac, ink, data);
+            if (nearX)
+                visit(vec2(side.x, -side.y), tile, frac, ink, data);
+            if (farX)
+                visit(-side, tile, frac, ink, data);
+        }
     }
 
     vec3 bg = colorMode > 1.5 ? mix(background.rgb, homeData.rgb, 0.24) : background.rgb;
     if (glow > 0.0)
         bg += glow * vec3(0.02, 0.055, 0.08);
 
-    vec3 color = bg;
-    if (ink > 0.0) {
-        vec3 fg = colorMode < 0.5 ? data.rgb : foreground.rgb;
-        if (glow > 0.0)
-            fg += glow * (vec3(0.28, 0.48, 0.6) + 0.3 * fg);
-        color = mix(bg, fg, ink);
-        if (glint != 0.0)
-            color += ink * (0.26 * glint * fg + 0.32 * abs(glint) * (1.0 - fg));
+    vec3 fg = colorMode < 0.5 ? data.rgb : foreground.rgb;
+    if (glow > 0.0)
+        fg += glow * (vec3(0.28, 0.48, 0.6) + 0.3 * fg);
+
+    // Blend light instead of display values (gamma 2 is close enough).
+    // Thin antialiased strokes would otherwise lose most of their energy.
+    vec3 paper = bg * bg;
+    vec3 text = fg * fg;
+    if (lit != 0.0) {
+        // Crests catch a highlight in the picture's own color, and enough of
+        // it spills between the letters to show the ring over empty areas.
+        float crest = max(lit, 0.0);
+        text = text * (lit > 0.0 ? 1.0 + 1.5 * lit : 1.0 / (1.0 - 1.6 * lit)) + 0.22 * crest * crest;
+        paper += (0.03 + 0.2 * (colorMode < 0.5 ? homeData.rgb * homeData.rgb : text)) * crest;
     }
+    vec3 color = sqrt(min(mix(paper, text, ink), 1.0));
 
     if (scanlines > 0.5)
         color *= 0.95 + 0.05 * cos(pixel.y * 1.5707963);

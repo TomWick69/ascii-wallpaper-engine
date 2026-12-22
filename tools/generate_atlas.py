@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Bake horizontal glyph strips. Each strip ends with the same Sobel glyphs."""
+"""Bake horizontal glyph strips plus the ink tables that calibrate them.
+
+NAME.png      One 32x64 tile per brightness level, sorted by how much ink each
+              glyph really has, followed by four edge strokes. Qt scales the
+              strip to the exact cell size while loading it.
+NAME_ink.png  256x2 lookup table, 16 bit values split over red and green.
+              Row 0: relative brightness (square root spaced) -> level.
+              Row 1: tile index -> ink coverage.
+"""
 import argparse
 from pathlib import Path
 import subprocess
@@ -15,125 +23,125 @@ RAMPS = {
     "blocks": " ░▒▓█",
     "directional": " _-/\\|",
 }
+WEIGHTS = {"classic": "Bold", "dense": "Black", "directional": "Black"}
 EDGES = "/\\|-"
-WIDTH, HEIGHT = 16, 32
-DENSE_THICKEN = 0.50
-DENSE_ALPHA_GAMMA = 0.85
-DENSE_GAMMA_LUT = [round(255 * ((i / 255.0) ** DENSE_ALPHA_GAMMA)) for i in range(256)]
+WIDTH, HEIGHT = 32, 64
+SCALE = 4               # supersampling while drawing
+FILL = 0.95             # share of the tile height covered by the tallest glyph
+EDGE_WIDTH = 5.0        # stroke width in tile pixels
+THICKEN = {"dense": 0.5}
 
 
-def match_font(pattern):
-    return subprocess.check_output(["fc-match", "-f", "%{file}", pattern], text=True).strip()
+def match_font(style):
+    return subprocess.check_output(
+        ["fc-match", "-f", "%{file}", f"Noto Sans Mono:style={style}"], text=True).strip()
 
 
-def glyph(font, char):
+def coverage(tile):
+    return ImageStat.Stat(tile).mean[0] / 255.0
+
+
+def shade_tile(level):
+    """Font-independent, seamless 0/25/50/75/100% coverage."""
+    order = ((0, 2), (3, 1))
     tile = Image.new("L", (WIDTH, HEIGHT))
-    if char in "░▒▓█":
-        # Font-independent, seamless 25/50/75/100% coverage, even with no ANSI glyphs.
-        level = " ░▒▓█".index(char)
-        order = ((0, 2), (3, 1))
-        tile.putdata([255 * (order[(y // 4) % 2][(x // 4) % 2] < level)
-                      for y in range(HEIGHT) for x in range(WIDTH)])
-        return tile
-    draw = ImageDraw.Draw(tile)
-    # A shared baseline keeps periods and underscores below the midline.
-    draw.text((WIDTH // 2, 24), char, fill=255, font=font, anchor="ms")
-    if char != " " and not tile.getbbox():
-        raise ValueError(f"Font did not render {char!r}")
+    tile.putdata([255 * (order[(y // 8) % 2][(x // 8) % 2] < level)
+                  for y in range(HEIGHT) for x in range(WIDTH)])
     return tile
 
 
-def fit_dense_font(font_path, chars):
-    probe = 64
-    cx, by = 32, 48
-    for size in range(36, 9, -1):
-        font = ImageFont.truetype(font_path, size)
-        min_l, min_t, max_r, max_b = probe, probe, -probe, -probe
-        for char in chars:
-            if char == " ":
-                continue
-            im = Image.new("L", (probe, probe))
-            ImageDraw.Draw(im).text((cx, by), char, fill=255, font=font, anchor="ms")
-            bbox = im.getbbox()
-            if not bbox:
-                raise ValueError(f"Font did not render {char!r}")
-            min_l = min(min_l, bbox[0] - cx)
-            min_t = min(min_t, bbox[1] - by)
-            max_r = max(max_r, bbox[2] - cx)
-            max_b = max(max_b, bbox[3] - by)
-        ink_h = max_b - min_t
-        if ink_h <= HEIGHT - 1:
-            baseline = round((HEIGHT - ink_h) / 2 - min_t)
-            canvas_w = max(WIDTH, (max_r - min_l) + 1)
-            return size, canvas_w, baseline
-    raise ValueError("Font cannot fit the 16×32 cells")
+def edge_tile(char):
+    """Strokes run from border to border so contours connect between cells."""
+    w, h = WIDTH * SCALE, HEIGHT * SCALE
+    tile = Image.new("L", (w, h))
+    draw = ImageDraw.Draw(tile)
+    half = EDGE_WIDTH * SCALE / 2
+    if char == "|":
+        draw.rectangle((w / 2 - half, 0, w / 2 + half - 1, h), fill=255)
+    elif char == "-":
+        draw.rectangle((0, h / 2 - half, w, h / 2 + half - 1), fill=255)
+    else:
+        # Half the horizontal span of a stroke of this width on a 1:2 diagonal.
+        dx = half * 5 ** 0.5 / 2
+        draw.polygon([(w - dx, 0), (w + dx, 0), (dx, h), (-dx, h)], fill=255)
+        if char == "\\":
+            tile = tile.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    return tile.resize((WIDTH, HEIGHT), Image.Resampling.BOX)
 
 
-def dense_glyph(font, char, canvas_w, baseline):
-    if char == " ":
-        return Image.new("L", (WIDTH, HEIGHT))
-    scale = 2
-    tile = Image.new("L", (canvas_w * scale, HEIGHT * scale))
-    ImageDraw.Draw(tile).text((canvas_w * scale // 2, baseline * scale),
-                              char, fill=255, font=font, anchor="ms")
-    if not tile.getbbox():
-        raise ValueError(f"Font did not render {char!r}")
-    tile = Image.blend(tile, tile.filter(ImageFilter.MaxFilter(3)), DENSE_THICKEN)
-    tile = tile.point(DENSE_GAMMA_LUT)
-    return tile.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
-
-
-def build_dense_strip(font_path, chars):
-    size, canvas_w, baseline = fit_dense_font(font_path, chars + EDGES)
-    font = ImageFont.truetype(font_path, size * 2)
+def font_tiles(font_path, chars, thicken):
+    """Draw glyphs at the font's own width and stretch them to fill the cell."""
+    w, h = WIDTH * SCALE, HEIGHT * SCALE
+    font = ImageFont.truetype(font_path, 100)
+    advance = max(font.getlength(c) for c in chars)
+    font = ImageFont.truetype(font_path, round(100 * w / advance))
+    canvas, top, bottom = {}, 2 * h, 0
+    for char in chars:
+        image = Image.new("L", (w, 2 * h))
+        ImageDraw.Draw(image).text((w // 2, h), char, fill=255, font=font, anchor="ms")
+        box = image.getbbox()
+        if char != " " and not box:
+            raise ValueError(f"Font did not render {char!r}")
+        if box:
+            top, bottom = min(top, box[1]), max(bottom, box[3])
+        canvas[char] = image
+    ink = round(h * FILL)
     tiles = []
     for char in chars:
-        tile = dense_glyph(font, char, canvas_w, baseline)
-        coverage = 0.0 if char == " " else ImageStat.Stat(tile).mean[0] / 255.0
-        tiles.append((coverage, char, tile))
-    # Keep space first and sort remaining glyphs strictly by measured ink coverage.
-    space = [entry for entry in tiles if entry[1] == " "]
-    rest = sorted((entry for entry in tiles if entry[1] != " "),
-                  key=lambda entry: (entry[0], entry[1]))
-    ordered = space + rest
-    edge_tiles = [dense_glyph(font, char, canvas_w, baseline) for char in EDGES]
-    all_tiles = [tile for _, _, tile in ordered] + edge_tiles
-    strip = Image.new("L", (WIDTH * len(all_tiles), HEIGHT))
-    for i, tile in enumerate(all_tiles):
-        strip.paste(tile, (i * WIDTH, 0))
-    return strip, size, [cov for cov, _, _ in ordered]
+        # One shared crop keeps every glyph on the same baseline.
+        tile = Image.new("L", (w, h))
+        body = canvas[char].crop((0, top, w, bottom)).resize((w, ink), Image.Resampling.BICUBIC)
+        tile.paste(body, (0, (h - ink) // 2))
+        if thicken:
+            tile = Image.blend(tile, tile.filter(ImageFilter.MaxFilter(2 * SCALE + 1)), thicken)
+        tiles.append((char, tile.resize((WIDTH, HEIGHT), Image.Resampling.BOX)))
+    return tiles
+
+
+def ink_table(covers, levels):
+    """Invert the measured coverage so brightness maps to it linearly."""
+    rows = [[], []]
+    peak = covers[levels - 1]
+    for x in range(256):
+        target = (x / 255) ** 2 * peak
+        level = next((i for i in range(1, levels) if covers[i] >= target), levels - 1)
+        low, high = covers[level - 1], covers[level]
+        position = level - 1 + (min(1.0, (target - low) / (high - low)) if high > low else 1.0)
+        rows[0].append(position / (levels - 1))
+        rows[1].append(covers[x] if x < len(covers) else 0.0)
+    table = Image.new("RGB", (256, 2))
+    for y, row in enumerate(rows):
+        for x, value in enumerate(row):
+            fixed = round(value * 65535)
+            table.putpixel((x, y), (fixed >> 8, fixed & 255, 0))
+    return table
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--font", help="Path to a monospace TTF or OTF")
+    parser.add_argument("--output", type=Path, default=ASSETS, help="Target folder")
     args = parser.parse_args()
-    path = args.font or match_font("Noto Sans Mono:style=Medium")
-    dense_path = args.font or match_font("Noto Sans Mono:style=Black")
-    for size in range(30, 7, -1):
-        font = ImageFont.truetype(path, size)
-        bounds = [font.getbbox(c, anchor="ms") for c in RAMPS["dense"]]
-        if all(l >= -8 and r <= 8 and t >= -24 and b <= 8 for l, t, r, b in bounds):
-            break
-    else:
-        raise ValueError("Font cannot fit the 16×32 cells")
-    print(f"Using {path} at {size}px")
-    ASSETS.mkdir(parents=True, exist_ok=True)
+    args.output.mkdir(parents=True, exist_ok=True)
     for name, ramp in RAMPS.items():
-        if name == "dense":
-            strip, dense_size, covs = build_dense_strip(dense_path, ramp)
-            strip.convert("RGB").save(ASSETS / f"{name}.png")
-            print(
-                f"{name}: {len(ramp)} levels + {len(EDGES)} edges "
-                f"({dense_path} at {dense_size}px, "
-                f"mean={sum(covs)/len(covs):.3f}, max={max(covs):.3f})"
-            )
-            continue
-        strip = Image.new("L", (WIDTH * (len(ramp) + len(EDGES)), HEIGHT))
-        for i, char in enumerate(ramp + EDGES):
-            strip.paste(glyph(font, char), (i * WIDTH, 0))
-        strip.convert("RGB").save(ASSETS / f"{name}.png")
-        print(f"{name}: {len(ramp)} levels + {len(EDGES)} edges")
+        if name == "blocks":
+            tiles = [(char, shade_tile(i)) for i, char in enumerate(ramp)]
+            source = "procedural"
+        else:
+            source = args.font or match_font(WEIGHTS[name])
+            tiles = font_tiles(source, ramp, THICKEN.get(name, 0))
+            tiles.sort(key=lambda entry: (coverage(entry[1]), entry[0]))
+        levels = len(tiles)
+        tiles += [(char, edge_tile(char)) for char in EDGES]
+        covers = [coverage(tile) for _, tile in tiles]
+        strip = Image.new("L", (WIDTH * len(tiles), HEIGHT))
+        for i, (_, tile) in enumerate(tiles):
+            strip.paste(tile, (i * WIDTH, 0))
+        strip.convert("RGB").save(args.output / f"{name}.png", optimize=True)
+        ink_table(covers, levels).save(args.output / f"{name}_ink.png", optimize=True)
+        print(f"{name}: {levels} levels + {len(EDGES)} edges, ink up to {covers[levels - 1]:.2f}"
+              f" ({source})\n  {''.join(char for char, _ in tiles[:levels])}")
 
 
 if __name__ == "__main__":

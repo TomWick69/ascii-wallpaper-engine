@@ -12,6 +12,7 @@ layout(std140, binding = 0) uniform buf {
     vec2 invGridSize;
     vec2 gridScale;
     float invColumns;
+    float tileInset;
     float levels;
     float colorMode;
     float scanlines;
@@ -29,8 +30,94 @@ layout(std140, binding = 0) uniform buf {
 layout(binding = 1) uniform sampler2D media;
 layout(binding = 2) uniform sampler2D cells;
 layout(binding = 3) uniform sampler2D atlas;
+layout(binding = 4) uniform sampler2D ink;
 
+// BEGIN SHARED: identical in ascii.frag and transition.frag, see tools/verify.py
 const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 toLinear(vec3 c) {
+    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+vec3 toDisplay(vec3 c) {
+    return max(1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, vec3(0.0));
+}
+
+// Bayer's 2x2 seed, expanded least significant coordinate bits first.
+// Floating point arithmetic also works on the GLSL ES 100 qsb target.
+float bayerSeed(vec2 p) {
+    vec2 b = mod(floor(p), 2.0);
+    return 2.0 * abs(b.x - b.y) + b.y;
+}
+
+float bayerThreshold(vec2 cell) {
+    float rank = 4.0 * bayerSeed(cell) + bayerSeed(cell * 0.5);
+    if (ditherMode > 1.5)
+        return (4.0 * rank + bayerSeed(cell * 0.25) + 0.5) * (1.0 / 64.0) - 0.5;
+    return (rank + 0.5) * (1.0 / 16.0) - 0.5;
+}
+
+float table(float x, float y) {
+    vec2 fixedPoint = texture(ink, vec2(x, y)).rg;
+    return (fixedPoint.r * 65280.0 + fixedPoint.g * 255.0) / 65535.0;
+}
+
+float inkOf(float index) {
+    return table((index + 0.5) / 256.0, 0.75);
+}
+
+vec3 adjust(vec3 linearRgb) {
+    vec3 rgb = clamp((toDisplay(linearRgb) - 0.5) * contrast + 0.5 + brightness, 0.0, 1.0);
+    return abs(invGamma - 1.0) > 1e-4 ? pow(rgb, vec3(invGamma)) : rgb;
+}
+
+// Text can only emit as much light as its densest glyph has ink. Follow the
+// picture closely in shadows and midtones and compress the highlights to fit.
+// A ramp ending in a full block has nothing to compress.
+float expose(float x, float peak) {
+    float k = 2.4 * (1.0 - peak);
+    return k < 0.01 ? x * peak : peak * (1.0 - exp(-k * x)) / (1.0 - exp(-k));
+}
+
+// Choose a glyph and its color so that ink * color + (1 - ink) * background
+// averages to the light of the source cell. A stroke >= 0 forces an edge glyph.
+void mapCell(vec3 rgb, float dither, float stroke, out vec3 color, out float index) {
+    float peak = inkOf(levels - 1.0);
+    vec3 target = toLinear(rgb);
+    vec3 paper = toLinear(background.rgb);
+
+    if (colorMode > 0.5) {
+        // Fixed ink: density is the only variable. Dark ink on light paper
+        // needs density where the picture is dark.
+        float light = dot(target, luma);
+        float density = dot(toLinear(foreground.rgb), luma) < dot(paper, luma)
+                        ? 1.0 - sqrt(light) : expose(light, peak) / peak;
+        float level = table((sqrt(density) * 255.0 + 0.5) / 256.0, 0.25);
+        color = rgb;
+        index = stroke < 0.0 ? clamp(floor(level * (levels - 1.0) + dither + 0.5), 0.0, levels - 1.0)
+                             : levels + stroke;
+        return;
+    }
+
+    // "need" is the ink required if the glyph used the purest possible color.
+    vec3 delta = target - paper;
+    vec3 room = mix(max(paper, 1e-4), max(1.0 - paper, 1e-4), step(0.0, delta));
+    vec3 ratio = abs(delta) / room;
+    float need = clamp(max(ratio.r, max(ratio.g, ratio.b)), 0.0, 1.0);
+    float wanted = expose(need, peak);
+    color = background.rgb;
+    index = 0.0;
+    if (wanted < 0.0008)
+        return;
+    // Share the brightness between density and color, then let the color
+    // absorb the rounding to a real glyph.
+    float level = table((pow(wanted / peak, 0.2) * 255.0 + 0.5) / 256.0, 0.25);
+    index = stroke < 0.0 ? clamp(floor(level * (levels - 1.0) + dither + 0.5), 1.0, levels - 1.0)
+                         : levels + stroke;
+    float strength = min(1.0, wanted / max(inkOf(index), 1e-3));
+    color = clamp(toDisplay(paper + delta / need * strength), 0.0, 1.0);
+}
+// END SHARED
 
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -49,30 +136,11 @@ float valueNoise(vec2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-float bayerSeed(vec2 p) {
-    vec2 b = mod(floor(p), 2.0);
-    return 2.0 * abs(b.x - b.y) + b.y;
-}
-
-float bayerThreshold(vec2 cell) {
-    float rank = 4.0 * bayerSeed(cell) + bayerSeed(cell * 0.5);
-    if (ditherMode > 1.5)
-        return (4.0 * rank + bayerSeed(cell * 0.25) + 0.5) * (1.0 / 64.0) - 0.5;
-    return (rank + 0.5) * (1.0 / 16.0) - 0.5;
-}
-
 float coverageIndex(vec2 local, float index) {
     if (index <= 0.0)
         return 0.0;
-    float lx = clamp(local.x, 0.5 / 16.0, 1.0 - 0.5 / 16.0);
+    float lx = clamp(local.x, tileInset, 1.0 - tileInset);
     return texture(atlas, vec2((index + lx) * invColumns, local.y)).r;
-}
-
-vec3 adjustColor(vec3 rgb) {
-    rgb = clamp((rgb - 0.5) * contrast + 0.5 + brightness, 0.0, 1.0);
-    if (abs(invGamma - 1.0) > 1e-4)
-        rgb = pow(rgb, vec3(invGamma));
-    return rgb;
 }
 
 vec3 sampleBox(vec2 cellMin, float scale) {
@@ -86,7 +154,7 @@ vec3 sampleBox(vec2 cellMin, float scale) {
             texture(media, clamp((cellMin + vec2(0.25, 0.75) * scale) * invGridSize, halfTexel, maxUv)).rgb +
             texture(media, clamp((cellMin + vec2(0.75, 0.75) * scale) * invGridSize, halfTexel, maxUv)).rgb
         );
-        return adjustColor(sum4 * 0.25);
+        return adjust(toLinear(sum4 * 0.25));
     }
     vec3 sum = vec3(0.0);
     for (int iy = 0; iy < 3; ++iy) {
@@ -97,7 +165,7 @@ vec3 sampleBox(vec2 cellMin, float scale) {
             sum += texture(media, uv).rgb;
         }
     }
-    return adjustColor(sum * (1.0 / 9.0));
+    return adjust(toLinear(sum * (1.0 / 9.0)));
 }
 
 float probeBoxLuma(vec2 cellMin, float scale) {
@@ -115,7 +183,7 @@ float probeBoxLuma(vec2 cellMin, float scale) {
 }
 
 vec4 compositeCell(vec2 pixel, vec2 curFrac, vec3 rgb, float idx, float decodeAmt, float boxA, float glyphA) {
-    float ink = coverageIndex(curFrac, idx);
+    float coverage = coverageIndex(curFrac, idx);
     vec3 bg = colorMode > 1.5 ? mix(background.rgb, rgb, 0.24) : background.rgb;
     vec3 fg = colorMode < 0.5 ? rgb : foreground.rgb;
     if (decodeAmt > 0.01) {
@@ -123,9 +191,10 @@ vec4 compositeCell(vec2 pixel, vec2 curFrac, vec3 rgb, float idx, float decodeAm
         fg = mix(fg, gleam, 0.36 * decodeAmt);
     }
 
-    float ga = ink * glyphA;
+    // Same light-linear blend as glyphs.frag, so the last frame matches it.
+    float ga = coverage * glyphA;
     float outA = ga + boxA * (1.0 - ga);
-    vec3 outPremul = fg * ga + bg * (boxA * (1.0 - ga));
+    vec3 outPremul = sqrt(mix(bg * bg, fg * fg, ga / max(outA, 1e-4))) * outA;
     if (scanlines > 0.5)
         outPremul *= 0.95 + 0.05 * cos(pixel.y * 1.5707963);
     return vec4(outPremul, outA) * qt_Opacity;
@@ -202,10 +271,8 @@ vec4 renderFocusZoom(vec2 pixel, vec2 grid, float u, vec2 seedVec) {
     } else {
         vec2 cellMin = (curTile - pivotCells) * curScale + pivotCells;
         rgb = sampleBox(cellMin, curScale);
-        float val = dot(rgb, luma) * (levels - 1.0);
-        if (ditherMode > 0.5)
-            val += bayerThreshold(curTile) * ditherStrength * 0.75;
-        idx = clamp(floor(val + 0.5), 0.0, levels - 1.0);
+        float dither = ditherMode > 0.5 ? bayerThreshold(curTile) * ditherStrength : 0.0;
+        mapCell(rgb, dither, -1.0, rgb, idx);
     }
 
     if (decodeAmt > 0.01 && !useFinalCells) {
@@ -309,10 +376,8 @@ vec4 renderQuadtree(vec2 pixel, vec2 grid, float u, vec2 seedVec) {
         curTile = floor(scaled);
         curFrac = scaled - curTile;
         rgb = sampleBox(curTile * curScale, curScale);
-        float val = dot(rgb, luma) * (levels - 1.0);
-        if (ditherMode > 0.5)
-            val += bayerThreshold(curTile) * ditherStrength * 0.65;
-        idx = clamp(floor(val + 0.5), 0.0, levels - 1.0);
+        float dither = ditherMode > 0.5 ? bayerThreshold(curTile) * ditherStrength : 0.0;
+        mapCell(rgb, dither, -1.0, rgb, idx);
     }
 
     if (decodeAmt > 0.01) {
