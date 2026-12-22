@@ -150,6 +150,25 @@ Item {
             verify(worst <= 3, "difference " + worst)
         }
 
+        // Wallpaper switchers swap to the normal wallpaper plugin on a fixed
+        // schedule: 0.85 durations after the trigger, plus 140 ms. Keep to it
+        // even when a busy desktop makes every frame slow.
+        function test_reverseFinishesOnSchedule() {
+            const view = mountView({ TransitionDuration: 1.8 })
+            tryVerify(() => view.hasRenderedMedia, 2000)
+            wait(200)
+            const start = Date.now()
+            host.cfg = Object.assign({}, host.cfg, { TransitionMode: 3, TransitionNonce: String(start) })
+            while (!view.holdingRaw && Date.now() - start < 4000) {
+                const frame = Date.now()
+                while (Date.now() - frame < 80) {}
+                wait(1)
+            }
+            verify(view.holdingRaw)
+            const took = Date.now() - start
+            verify(took > 1200 && took < 1530 + 140, "took " + took + " ms")
+        }
+
         function test_disabledTransition() {
             const view = mountView({ Transition: false })
             tryVerify(() => view.hasRenderedMedia, 800)

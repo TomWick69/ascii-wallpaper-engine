@@ -73,6 +73,7 @@ Item {
         && (rawLoader.item as Image)?.status === Image.Loading
     property real transitionProgress: 0
     property real transitionElapsed: 0
+    property double transitionTriggerMs: 0
     property real transitionSeed: 1
 
     function isFreshNonce(nonceStr: string): bool {
@@ -268,6 +269,7 @@ Item {
     function startAsciiToNormal() {
         if (pondItem)
             pondItem.reset()
+        transitionTriggerMs = Date.now()
         holdingRaw = false
         transitionReverse = true
         transitionUseFrozen = false
@@ -600,16 +602,27 @@ Item {
     // Vsync-locked transition animation clock, detached whenever idle.
     FrameAnimation {
         id: transitionClock
+        property double startMs: 0
+        property real durationMs: 1
         running: !view.paused && view.transitionAnimating
         onTriggered: {
-            // Count drawn frames, not wall time: compiling the shader or a busy
-            // desktop would otherwise skip straight past the animation.
-            if (currentFrame > 1)
-                view.transitionElapsed += Math.min(frameTime, 0.05)
-            const dur = view.transitionReverse
-                ? Math.max(300, view.transitionDurationMs * 0.85)
-                : view.transitionDurationMs
-            view.transitionProgress = Math.min(1.0, view.transitionElapsed * 1000 / dur)
+            // Start on the first drawn frame, so compiling the shader does not
+            // skip the opening. From then on follow the wall clock.
+            if (currentFrame < 2)
+                return
+            const now = Date.now()
+            if (currentFrame === 2) {
+                startMs = now
+                durationMs = view.transitionDurationMs
+                if (view.transitionReverse) {
+                    // Wallpaper switchers swap plugins 0.85 durations after the
+                    // trigger. Make up for the time spent loading the picture.
+                    const full = Math.max(300, durationMs * 0.85)
+                    durationMs = Math.max(full * 0.6, full - (now - view.transitionTriggerMs))
+                }
+            }
+            view.transitionElapsed = Math.max(0, now - startMs) / 1000
+            view.transitionProgress = Math.min(1.0, (now - startMs) / durationMs)
             if (view.transitionProgress >= 1.0)
                 view.finishTransition()
         }
