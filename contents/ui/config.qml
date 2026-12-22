@@ -174,7 +174,8 @@ ColumnLayout {
         Controls.ComboBox {
             id: transitionStyle
             Kirigami.FormData.label: "Transition style:"
-            model: ["Resolution build-up", "Quadtree shatter"]
+            model: ["Resolution build-up", "Quadtree shatter", "Digital rain", "Burn", "Black hole",
+                    "Shockwave", "Departure board", "VHS glitch", "Hexagons", "Old TV"]
             enabled: transitionToggle.checked
         }
         Scale {

@@ -33,6 +33,11 @@ Item {
     function lightness(c: color): real {
         return 0.2126 * c.r * c.r + 0.7152 * c.g * c.g + 0.0722 * c.b * c.b
     }
+    // The same hue at full brightness, so that light effects glow with dark ink.
+    function vivid(c: color): color {
+        const peak = Math.max(c.r, c.g, c.b)
+        return peak > 0.01 ? Qt.rgba(c.r / peak, c.g / peak, c.b / peak, 1) : Qt.rgba(1, 1, 1, 1)
+    }
     // Half an atlas texel: keeps displaced glyphs from sampling their neighbors.
     readonly property real tileInset: 0.5 / Math.min(32, cell * dpr)
     readonly property bool repulsionActive: config.Repulsion && config.PushStrength > 0
@@ -50,6 +55,24 @@ Item {
     readonly property int transitionModeCfg: Number(config.TransitionMode ?? 0)
     readonly property string transitionFromCfg: String(config.TransitionFrom ?? "")
     readonly property int transitionSteps: Math.max(1, Math.min(4, Math.round(Math.log2(Math.max(2, grid.height / 16)))))
+
+    // In the order of the TransitionStyle setting. Every style has its own
+    // shader and only pays for what it draws: "coarse" analyzes the picture
+    // with larger characters too (2: every size, 1: just the largest), "large"
+    // loads the glyphs at full size.
+    readonly property var transitionStyles: [
+        { shader: "resolution", coarse: 2, large: true },
+        { shader: "quadtree", coarse: 2, large: true },
+        { shader: "rain", coarse: 0, large: true },
+        { shader: "burn", coarse: 0, large: false },
+        { shader: "blackhole", coarse: 0, large: true },
+        { shader: "shockwave", coarse: 0, large: false },
+        { shader: "flap", coarse: 1, large: true },
+        { shader: "glitch", coarse: 0, large: false },
+        { shader: "hex", coarse: 0, large: false },
+        { shader: "crt", coarse: 0, large: false }
+    ]
+    readonly property var transitionStyle: transitionStyles[Number(config.TransitionStyle ?? 0)] ?? transitionStyles[0]
 
     property bool captureQueued: false
     property bool analysisQueued: false
@@ -69,6 +92,8 @@ Item {
     property bool transitionAnimating: false
     property bool transitionReverse: false
     property bool transitionUseFrozen: false
+    property ShaderEffectSource snapshot: null
+    property ShaderEffectSource nextSnapshot: null
     property bool transitionUseRaw: false
     property string transitionFromSource: ""
     property bool holdingRaw: false
@@ -165,25 +190,41 @@ Item {
             capturedFirstVideoFrame = true
     }
 
-    function beginBackdropFreeze() {
+    // Capture what is on screen, also half way through another transition. The
+    // new snapshot is a separate item because that transition may still be
+    // drawing from the previous one.
+    function takeSnapshot() {
+        nextSnapshot?.destroy()
+        nextSnapshot = null
         if (width <= 0 || height <= 0) {
             waitingForBackdrop = false
             return
         }
-        if (transitionActive && transitionUseFrozen && !transitionReverse
-                && transitionProgress < 0.36 && frozenBackdrop.sourceItem !== null) {
-            waitingForBackdrop = false
-            return
-        }
-        const activeTransition = transitionLoader.item as Item
-        const captureTarget = (transitionActive && !waitingForBackdrop
-                && transitionProgress >= 0.36 && activeTransition)
-            ? activeTransition : outputEffect
-        frozenBackdrop.textureSize = Qt.size(Math.max(1, Math.round(stage.width * dpr)),
-                                             Math.max(1, Math.round(stage.height * dpr)))
-        frozenBackdrop.sourceItem = captureTarget
+        const running = transitionLoader.item as Item
+        nextSnapshot = snapshotComponent.createObject(stage, {
+            sourceItem: running && transitionProgress > 0 ? running : outputEffect,
+            textureSize: Qt.size(Math.max(1, Math.round(stage.width * dpr)),
+                                 Math.max(1, Math.round(stage.height * dpr)))
+        })
         waitingForBackdrop = true
-        frozenBackdrop.scheduleUpdate()
+    }
+
+    function useSnapshot() {
+        const previous = snapshot
+        snapshot = nextSnapshot
+        nextSnapshot = null
+        previous?.destroy()
+        transitionProgress = 0
+        waitingForBackdrop = false
+        tryBeginTransition()
+    }
+
+    function dropSnapshots() {
+        const old = [snapshot, nextSnapshot]
+        waitingForBackdrop = false
+        snapshot = null
+        nextSnapshot = null
+        old.forEach(item => item?.destroy())
     }
 
     function tryBeginTransition() {
@@ -202,7 +243,6 @@ Item {
 
     function finishTransition() {
         transitionAnimating = false
-        waitingForBackdrop = false
         waitingForMedia = false
         if (transitionReverse) {
             transitionActive = false
@@ -210,7 +250,7 @@ Item {
             transitionUseRaw = false
             transitionFromSource = ""
             holdingRaw = true
-            frozenBackdrop.sourceItem = null
+            dropSnapshots()
             return
         }
         transitionActive = false
@@ -218,31 +258,34 @@ Item {
         transitionUseRaw = false
         transitionFromSource = ""
         holdingRaw = false
-        frozenBackdrop.sourceItem = null
+        dropSnapshots()
     }
 
     function cancelTransition() {
         const keepRaw = transitionReverse
         transitionAnimating = false
         transitionActive = false
-        waitingForBackdrop = false
         waitingForMedia = false
         transitionUseFrozen = false
         transitionUseRaw = false
         transitionFromSource = ""
         holdingRaw = keepRaw
-        frozenBackdrop.sourceItem = null
+        dropSnapshots()
         if (!keepRaw)
             requestCapture()
     }
 
     function startNormalToAscii(fromUri: string) {
+        if (transitionActive && transitionProgress > 0) {
+            // Neither picture is fully there. Continue from what is on screen.
+            startFromSnapshot()
+            return
+        }
         if (pondItem)
             pondItem.reset()
         transitionReverse = false
         transitionUseFrozen = false
-        waitingForBackdrop = false
-        frozenBackdrop.sourceItem = null
+        dropSnapshots()
         if (fromUri && fromUri !== path) {
             transitionFromSource = fromUri
             transitionUseRaw = false
@@ -260,17 +303,18 @@ Item {
         tryBeginTransition()
     }
 
-    function startAsciiToAscii() {
+    function startFromSnapshot() {
         if (pondItem)
             pondItem.reset()
+        transitionAnimating = false
+        waitingForMedia = !mediaLoaded
+        // First: a running transition stops following the settings below.
+        takeSnapshot()
         holdingRaw = false
         transitionReverse = false
         transitionUseRaw = false
         transitionFromSource = ""
         transitionUseFrozen = true
-        transitionAnimating = false
-        waitingForMedia = !mediaLoaded
-        beginBackdropFreeze()
         tryBeginTransition()
     }
 
@@ -283,8 +327,7 @@ Item {
         transitionUseFrozen = false
         transitionFromSource = ""
         transitionUseRaw = true
-        waitingForBackdrop = false
-        frozenBackdrop.sourceItem = null
+        dropSnapshots()
         transitionProgress = 0
         transitionElapsed = 0
         transitionAnimating = false
@@ -309,7 +352,7 @@ Item {
         } else if (transitionModeCfg === 3) {
             startAsciiToNormal()
         } else if (transitionModeCfg === 2 && hasRenderedMedia) {
-            startAsciiToAscii()
+            startFromSnapshot()
         }
     }
 
@@ -360,7 +403,7 @@ Item {
         else if (fresh && transitionModeCfg === 3)
             startAsciiToNormal()
         else
-            startAsciiToAscii()
+            startFromSnapshot()
     }
     onTransitionNonceChanged: {
         if (initialized)
@@ -398,8 +441,9 @@ Item {
             cache: false
             autoTransform: true
             fillMode: Image.PreserveAspectCrop
-            // Qt multiplies sourceSize by the device pixel ratio itself.
-            sourceSize: Qt.size(Math.ceil(view.width), Math.ceil(view.height))
+            // In device pixels: Qt only adapts sourceSize to the screen's
+            // scaling for vector graphics.
+            sourceSize: Qt.size(Math.ceil(view.width * view.dpr), Math.ceil(view.height * view.dpr))
             source: view.rawSource
         }
     }
@@ -439,7 +483,7 @@ Item {
         // capture it a bit finer to keep the box filter from skipping pixels.
         textureSize: Qt.size(view.grid.width * (view.video ? 3 : 2),
                              view.grid.height * (view.video ? 6 : 4))
-        mipmap: view.transitionActive
+        mipmap: view.transitionActive && view.transitionStyle.coarse > 0
         smooth: true
         live: false
         onTextureSizeChanged: view.requestCapture()
@@ -450,7 +494,7 @@ Item {
         visible: false
         smooth: true
         // Scaled while loading so glyphs map 1:1 onto device pixels.
-        sourceSize: Qt.size(Math.round(view.columns * view.cell), Math.round(view.cell * 2))
+        sourceSize: Qt.size(Math.round(view.columns * view.cell * view.dpr), Math.round(view.cell * 2 * view.dpr))
         source: "../assets/" + view.rampName + ".png"
     }
 
@@ -495,9 +539,9 @@ Item {
     component CoarseCells: ShaderEffectSource {
         id: coarse
         required property int power
-        readonly property alias effect: reducer
+        required property bool wanted
         visible: false
-        sourceItem: reducer
+        sourceItem: wanted ? reducer : null
         hideSource: true
         smooth: false
         textureSize: Qt.size(reducer.width, reducer.height)
@@ -666,6 +710,18 @@ Item {
         }
     }
 
+    // Qt returns the memory of a finished transition while drawing the next
+    // frame, which a still picture may never need. Ask for one.
+    onTransitionActiveChanged: {
+        if (!transitionActive)
+            transitionCleanup.restart()
+    }
+    Timer {
+        id: transitionCleanup
+        interval: 200
+        onTriggered: outputEffect.update()
+    }
+
     // Failsafe so an unreadable file or stalled loader can never freeze the backdrop.
     Timer {
         id: transitionWaitFailsafe
@@ -760,10 +816,8 @@ Item {
                     fillMode: Image.PreserveAspectCrop
                     // Decode straight to the texels the grid needs. Qt box-filters
                     // while decoding, which is both smaller and more accurate than
-                    // minifying a large texture. Qt multiplies this by the device
-                    // pixel ratio, so divide it out again.
-                    sourceSize: Qt.size(Math.ceil(view.grid.width * 2 / view.dpr),
-                                        Math.ceil(view.grid.height * 4 / view.dpr))
+                    // minifying a large texture.
+                    sourceSize: Qt.size(view.grid.width * 2, view.grid.height * 4)
                     source: view.imageSource
                 }
             }
@@ -779,8 +833,8 @@ Item {
         ShaderEffect {
             id: outputEffect
             anchors.fill: parent
-            z: view.waitingForBackdrop ? 1 : 0
-            visible: (!view.transitionActive && !view.holdingRaw) || view.waitingForBackdrop
+            visible: !view.transitionActive && !view.holdingRaw
+                     || view.nextSnapshot !== null && view.nextSnapshot.sourceItem === outputEffect
             blending: !view.opaque || view.opacity < 1
 
             readonly property real activePush: (motion.cursorHovered && view.repulsionActive)
@@ -825,55 +879,89 @@ Item {
             fragmentShader: view.pondActive ? "shaders/glyphs_pond.frag.qsb" : "shaders/glyphs.frag.qsb"
         }
 
-        // Frozen snapshot of the previous rendered ASCII wallpaper during ASCII->ASCII switches.
-        // Must stay visible (behind outputEffect) during the 1-frame capture so Qt Quick runs scheduleUpdate().
-        ShaderEffectSource {
-            id: frozenBackdrop
-            anchors.fill: parent
-            z: view.waitingForBackdrop ? 0 : 1
-            visible: view.waitingForBackdrop || (view.transitionActive && view.transitionUseFrozen)
-            live: false
-            hideSource: false
-            smooth: false
-            sourceItem: null
-            onScheduledUpdateCompleted: {
-                if (view.waitingForBackdrop) {
-                    view.waitingForBackdrop = false
-                    view.tryBeginTransition()
+        // What was on screen before a switch. Created for the transition and
+        // destroyed after it, which also frees its texture. It has to be visible
+        // to get captured, so it hides behind everything else.
+        Component {
+            id: snapshotComponent
+            ShaderEffectSource {
+                id: capture
+                anchors.fill: parent
+                z: -1
+                visible: view.nextSnapshot === capture
+                live: false
+                smooth: true
+                onScheduledUpdateCompleted: {
+                    if (view.nextSnapshot === capture)
+                        view.useSnapshot()
                 }
             }
         }
 
-        // Load the coarse-to-fine transition shader only while a transition is running.
+        // Load the transition shader only while a transition is running.
         Loader {
             id: transitionLoader
             anchors.fill: parent
             z: 2
-            active: view.transitionActive && !view.waitingForBackdrop
+            active: view.transitionActive
             sourceComponent: ShaderEffect {
                 id: transitionEffect
                 anchors.fill: parent
-                blending: true
+                blending: !view.opaque || view.opacity < 1
+                // Shown before the clock starts, so the shader is compiled by then.
+                visible: view.transitionReverse || view.snapshot !== null || view.transitionAnimating
+                         || view.transitionProgress > 0
 
-                readonly property real steps: view.transitionSteps
+                readonly property var style: view.transitionStyle
+                readonly property bool usesRaw: view.snapshot === null
+                property real steps: view.transitionSteps
                 property var cells: cellData
-                property var cells1: coarse1
-                property var cells2: steps > 1 ? coarse2 : coarse1
-                property var cells3: steps > 2 ? coarse3 : coarse1
-                property var cells4: steps > 3 ? coarse4 : coarse1
+                readonly property var largest: [coarse1, coarse2, coarse3, coarse4][view.transitionSteps - 1]
+                property var cells1: coarse1.wanted ? coarse1 : largest
+                property var cells2: coarse2.wanted ? coarse2 : largest
+                property var cells3: coarse3.wanted ? coarse3 : largest
+                property var cells4: coarse4.wanted ? coarse4 : largest
                 property var atlas: glyphs
                 property var atlasLarge: largeGlyphs
+                property var backdrop: view.snapshot ?? rawCopy
                 property size resolution: Qt.size(width, height)
+                property real cellPixels: view.cell * 2 * view.dpr
                 property size gridSize: view.grid
+                property size margin: Qt.size(-stage.x / view.cell, -stage.y / (view.cell * 2))
                 property real invColumns: 1 / view.columns
                 property real tileInset: view.tileInset
                 property real levels: view.levels
                 property real inverted: view.inverted ? 1 : 0
                 property real scanlines: view.config.Scanlines ? 1 : 0
-                property real progress: view.transitionReverse ? (1.0 - view.transitionProgress) : view.transitionProgress
+                property color accent: view.config.ColorMode > 0 ? view.vivid(view.config.Foreground) : "transparent"
+                property real progress: view.transitionProgress
                 property real elapsed: view.transitionElapsed
+                property real outgoing: 0
+                Binding on outgoing {
+                    value: view.transitionReverse ? 1 : 0
+                    when: !view.waitingForBackdrop
+                    restoreMode: Binding.RestoreNone
+                }
                 property real seed: view.transitionSeed % 97
-                property real transitionStyle: Number(view.config.TransitionStyle ?? 0)
+
+                // The normal wallpaper. Only a video changes meanwhile.
+                ShaderEffectSource {
+                    id: rawCopy
+                    visible: false
+                    sourceItem: !transitionEffect.usesRaw ? null
+                        : view.video && !view.transitionFromSource ? sourceFrame : rawLoader
+                    sourceRect: sourceItem === rawLoader ? Qt.rect(stage.x, stage.y, stage.width, stage.height)
+                                                         : Qt.rect(0, 0, 0, 0)
+                    live: view.video && !view.transitionFromSource
+                    smooth: true
+                }
+                Connections {
+                    target: view
+                    function onTransitionAnimatingChanged() {
+                        if (view.transitionAnimating && transitionEffect.usesRaw)
+                            rawCopy.scheduleUpdate()
+                    }
+                }
 
                 // The strip at its baked size, so oversized characters stay sharp.
                 Image {
@@ -881,14 +969,17 @@ Item {
                     visible: false
                     smooth: true
                     mipmap: true
-                    source: "../assets/" + view.rampName + ".png"
+                    source: transitionEffect.style.large ? "../assets/" + view.rampName + ".png" : ""
                 }
-                CoarseCells { id: coarse1; power: 1 }
-                CoarseCells { id: coarse2; power: 2; sourceItem: transitionEffect.steps > 1 ? effect : null }
-                CoarseCells { id: coarse3; power: 3; sourceItem: transitionEffect.steps > 2 ? effect : null }
-                CoarseCells { id: coarse4; power: 4; sourceItem: transitionEffect.steps > 3 ? effect : null }
+                function wants(power: int): bool {
+                    return power === steps ? style.coarse > 0 : power < steps && style.coarse > 1
+                }
+                CoarseCells { id: coarse1; power: 1; wanted: transitionEffect.wants(1) }
+                CoarseCells { id: coarse2; power: 2; wanted: transitionEffect.wants(2) }
+                CoarseCells { id: coarse3; power: 3; wanted: transitionEffect.wants(3) }
+                CoarseCells { id: coarse4; power: 4; wanted: transitionEffect.wants(4) }
 
-                fragmentShader: "shaders/transition.frag.qsb"
+                fragmentShader: "shaders/transition_" + style.shader + ".frag.qsb"
             }
         }
     }

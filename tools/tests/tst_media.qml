@@ -43,11 +43,11 @@ Item {
             return host.item
         }
 
-        function findImage(item, source) {
-            if (item.paintedWidth !== undefined && String(item.source).endsWith(source))
+        function findImage(item, source, accept = image => true) {
+            if (item.paintedWidth !== undefined && String(item.source).endsWith(source) && accept(item))
                 return item
             for (const child of item.children) {
-                const found = findImage(child, source)
+                const found = findImage(child, source, accept)
                 if (found)
                     return found
             }
@@ -84,6 +84,20 @@ Item {
             verify(image.implicitWidth > 0)
             verify(image.implicitWidth * image.implicitHeight
                    <= view.grid.width * 2 * view.grid.height * 4 * 1.1)
+            // Neither too large nor too small. Run with QT_SCALE_FACTOR=2 as well.
+            verify(image.implicitWidth >= view.grid.width * 2 * 0.98)
+            const glyphs = findImage(view, view.rampName + ".png")
+            verify(glyphs !== null)
+            compare(glyphs.implicitHeight, Math.round(view.cell * 2 * view.dpr))
+        }
+
+        function test_normalPictureFillsTheScreen() {
+            const view = mountView({})
+            tryVerify(() => view.hasRenderedMedia, 1500)
+            host.cfg = Object.assign({}, host.cfg, { TransitionMode: 3, TransitionNonce: String(Date.now()) })
+            const isRaw = image => image.implicitWidth >= scene.width * view.dpr * 0.98
+                                   && image.implicitHeight >= scene.height * view.dpr * 0.98
+            tryVerify(() => findImage(view, "dusk.png", isRaw) !== null, 1500)
         }
 
         function test_cellsCoverWholePixels() {
